@@ -1,5 +1,6 @@
 #include "linux_process_killer.hpp"
 #include <format>
+#include <chrono>
 #include <csignal>
 #include <cerrno>
 #include <cstring>
@@ -94,13 +95,17 @@ void LinuxProcessKiller::collect_descendants_from_proc(const int root_pid,
         return;
     }
 
-    // BFS/DFS to collect all descendants of root_pid
+    // DFS to collect all descendants of root_pid. The parent map comes from a
+    // non-atomic /proc scan: a PID recycled mid-scan can close a parent cycle
+    // (A's parent B, B's parent A), so track visited PIDs or this never ends.
     std::vector<int> stack;
+    std::set<int> visited;
     stack.push_back(root_pid);
 
     while (!stack.empty()) {
         int pid = stack.back();
         stack.pop_back();
+        if (!visited.insert(pid).second) continue;
 
         result.push_back(pid);
 
@@ -248,6 +253,7 @@ KillResult LinuxProcessKiller::kill_process_tree(int pid, bool force,
     const int signal = force ? SIGKILL : SIGTERM;
     int skipped = 0;
     int failed = 0;
+    bool root_signaled = false;
     for (const int p : kill_order) {
         auto it = start_times.find(p);
         if (it == start_times.end()) {
@@ -258,15 +264,29 @@ KillResult LinuxProcessKiller::kill_process_tree(int pid, bool force,
             skipped++;
             continue;
         }
-        if (kill(p, signal) == -1 && errno != ESRCH) {
-            failed++;
+        if (kill(p, signal) == -1) {
+            if (errno != ESRCH) failed++;
+        } else if (p == pid) {
+            root_signaled = true;
         }
     }
 
-    // Check if root process was killed successfully
+    // Check if root process was killed successfully. kill() only queues the
+    // signal: right after it returns the root is usually still alive, even
+    // under SIGKILL, so checking at once made every successful force tree kill
+    // report failure. Poll briefly for it to exit (or turn zombie) first:
+    // SIGTERM gets the same 100 ms as kill_process(), SIGKILL up to 500 ms
+    // (only uninterruptible sleep delays it; the usual case is a few ms).
     bool root_same = false;
     if (auto it = start_times.find(pid); it != start_times.end()) {
         root_same = is_same_process(pid, it->second);
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(force ? 500 : 100);
+        while (root_signaled && root_same && !is_zombie(pid) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            root_same = is_same_process(pid, it->second);
+        }
     }
 
     if (root_same) {

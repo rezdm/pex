@@ -9,16 +9,21 @@
 
 namespace pex {
 
-std::vector<LibraryInfo> ProcfsReader::get_libraries(const int pid) {
+std::vector<LibraryInfo> ProcfsReader::get_libraries(const int pid, const bool with_resident_size) {
     std::vector<LibraryInfo> libraries;
     const std::string proc_path = "/proc/" + std::to_string(pid);
     const std::string exe_path = read_symlink(proc_path + "/exe");
 
-    // Prefer smaps: same header lines as maps, plus per-mapping attribute lines
-    // (we use "Rss:" to compute per-library resident size). Falls back to maps
-    // when smaps is not readable (insufficient privileges).
-    std::ifstream file(proc_path + "/smaps");
-    if (!file) {
+    // smaps has the same header lines as maps, plus per-mapping attribute
+    // lines (we use "Rss:" to compute per-library resident size). It costs a
+    // page-table walk of the target, so it is read only when resident sizes
+    // are wanted. Falls back to maps when smaps is not readable (insufficient
+    // privileges).
+    std::ifstream file;
+    if (with_resident_size) {
+        file.open(proc_path + "/smaps");
+    }
+    if (!file.is_open()) {
         file.open(proc_path + "/maps");
         if (!file) return libraries;
     }

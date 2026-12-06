@@ -8,16 +8,23 @@
 #include "../src/core/services/snapshot_diff.hpp"
 #ifdef __linux__
 #include "../src/platform/linux/procfs/procfs_stat_parse.hpp"
+#include "../src/platform/linux/procfs/procfs_net_parse.hpp"
+#include <arpa/inet.h>
 #endif
 
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -199,6 +206,136 @@ std::shared_ptr<pex::DataSnapshot> make_pid_snapshot(const std::vector<int>& pid
     return snap;
 }
 
+// Minimal providers for driving DataStore's tree building from a fixed list.
+struct FakeProcessProvider : pex::IProcessDataProvider {
+    std::vector<pex::ProcessInfo> processes;
+    std::vector<pex::ProcessInfo> get_all_processes(int64_t) override { return processes; }
+    std::optional<pex::ProcessInfo> get_process_info(int, int64_t) override { return {}; }
+    std::vector<pex::ThreadInfo> get_threads(int) override { return {}; }
+    std::string get_thread_stack(int, int64_t) override { return {}; }
+    std::vector<pex::FileHandleInfo> get_file_handles(int) override { return {}; }
+    std::vector<pex::NetworkConnectionInfo> get_network_connections(int) override { return {}; }
+    std::vector<pex::MemoryMapInfo> get_memory_maps(int) override { return {}; }
+    std::vector<pex::EnvironmentVariable> get_environment_variables(int) override { return {}; }
+    std::vector<pex::LibraryInfo> get_libraries(int) override { return {}; }
+    std::vector<pex::ParseError> get_recent_errors() override { return {}; }
+    void clear_errors() override {}
+};
+
+struct FakeSystemProvider : pex::ISystemDataProvider {
+    pex::CpuTimes get_cpu_times() override { return {}; }
+    std::vector<pex::CpuTimes> get_per_cpu_times() override { return {}; }
+    void get_per_cpu_times(std::vector<pex::CpuTimes>& out) override { out.clear(); }
+    pex::MemoryInfo get_memory_info() override { return {}; }
+    pex::SwapInfo get_swap_info() override { return {}; }
+    pex::LoadAverage get_load_average() override { return {}; }
+    pex::UptimeInfo get_uptime() override { return {}; }
+    [[nodiscard]] unsigned int get_processor_count() const override { return 1; }
+    [[nodiscard]] long get_clock_ticks_per_second() const override { return 100; }
+    [[nodiscard]] uint64_t get_boot_time_seconds() const override { return 0; }
+    [[nodiscard]] std::string get_system_info_string() const override { return "fake"; }
+};
+
+// One collection tick over 'processes'; returns the published snapshot.
+std::shared_ptr<pex::DataSnapshot> collect_once(std::vector<pex::ProcessInfo> processes) {
+    FakeProcessProvider procs;
+    procs.processes = std::move(processes);
+    FakeSystemProvider sys;
+    pex::DataStore store(&procs, &sys);
+    store.start();
+    std::shared_ptr<pex::DataSnapshot> snap;
+    for (int i = 0; i < 500; i++) {  // up to ~5 s for the first tick
+        snap = store.get_snapshot();
+        if (snap && !snap->process_map.empty()) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    store.stop();
+    return snap;
+}
+
+bool is_tree_child(const pex::DataSnapshot& snap, const int child, const int parent) {
+    const auto it = snap.process_map.find(parent);
+    if (it == snap.process_map.end()) return false;
+    for (const auto& c : it->second->children) {
+        if (c->info.pid == child) return true;
+    }
+    return false;
+}
+
+// parent_pid as published, or INT_MIN when the process is missing from the map
+// (so a regression fails the check instead of throwing out of process_map.at).
+int published_parent(const pex::DataSnapshot& snap, const int pid) {
+    const auto it = snap.process_map.find(pid);
+    return it == snap.process_map.end() ? std::numeric_limits<int>::min()
+                                        : it->second->info.parent_pid;
+}
+
+bool is_tree_root(const pex::DataSnapshot& snap, const int pid) {
+    for (const auto& r : snap.process_tree) {
+        if (r->info.pid == pid) return true;
+    }
+    return false;
+}
+
+void test_tree_recycled_parent_pids() {
+    using namespace std::chrono_literals;
+    const auto t0 = std::chrono::system_clock::time_point{} + 1'000'000s;
+    auto proc = [](const int pid, const int ppid, const std::chrono::system_clock::time_point start) {
+        pex::ProcessInfo p;
+        p.pid = pid;
+        p.parent_pid = ppid;
+        p.start_time = start;
+        p.thread_count = 1;
+        return p;
+    };
+
+    const auto snap = collect_once({
+        proc(1, 0, t0),
+        // Windows-style parent cycle: Y (1000) still reports its dead parent's
+        // PID 500, which Y's own younger child Z now holds. Before the fix
+        // neither was a root and both vanished, with Y's other child 1100.
+        proc(1000, 500, t0 + 10s),   // Y
+        proc(500, 1000, t0 + 20s),   // Z, Y's child
+        proc(1100, 1000, t0 + 30s),  // Y's other child
+        // Stale parent without a cycle: P's reported parent Q is younger than
+        // P, so Q is not P's real parent.
+        proc(600, 700, t0 + 5s),     // P
+        proc(700, 1, t0 + 50s),      // Q
+        // Legit links: an older parent, an equal (coarse) start time, and an
+        // unknown start time on either side all keep the link.
+        proc(800, 1, t0 + 5s),
+        proc(900, 800, t0 + 5s),
+        proc(950, 1, std::chrono::system_clock::time_point{}),
+        proc(960, 950, t0 + 1s),
+    });
+    CHECK(snap != nullptr);
+    if (!snap) return;
+
+    // Nothing is dropped: every process is in the map and counted once.
+    CHECK_EQ(snap->process_count, 10);
+    CHECK_EQ(snap->process_map.size(), size_t{10});
+    CHECK_EQ(snap->thread_count, 10);
+
+    // The cycle is broken at the stale link: Y becomes a root, Z stays its child.
+    CHECK(is_tree_root(*snap, 1000));
+    CHECK(is_tree_child(*snap, 500, 1000));
+    CHECK(is_tree_child(*snap, 1100, 1000));
+    CHECK_EQ(published_parent(*snap, 1000), -1);
+    CHECK_EQ(published_parent(*snap, 500), 1000);
+
+    CHECK(is_tree_root(*snap, 600));
+    CHECK_EQ(published_parent(*snap, 600), -1);
+    CHECK(is_tree_child(*snap, 700, 1));
+
+    CHECK(is_tree_child(*snap, 800, 1));
+    CHECK(is_tree_child(*snap, 900, 800));
+    CHECK(is_tree_child(*snap, 950, 1));
+    CHECK(is_tree_child(*snap, 960, 950));
+    CHECK_EQ(published_parent(*snap, 900), 800);
+
+    CHECK_EQ(snap->process_tree.size(), size_t{3});  // 1, 600, 1000
+}
+
 void test_snapshot_diff() {
     const auto older = make_pid_snapshot({1, 2, 5});
     const auto newer = make_pid_snapshot({2, 3, 5, 7});
@@ -284,6 +421,54 @@ void test_procfs_thread_stat() {
     const auto h = parse_thread_stat("1 (x) R 1 2 3");
     CHECK_EQ(h.processor, -1);
 }
+
+// Encode an address the way the kernel prints it in /proc/net/tcp{,6}:
+// every 32-bit word of the address, read straight from memory (host byte
+// order), as %08X. Lets the decode test run on any endianness.
+std::string kernel_net_hex(const int family, const char* text, const unsigned port) {
+    unsigned char bytes[16] = {};
+    inet_pton(family, text, bytes);
+    const int words = family == AF_INET6 ? 4 : 1;
+    std::string out;
+    for (int i = 0; i < words; i++) {
+        uint32_t word = 0;
+        std::memcpy(&word, bytes + i * 4, sizeof(word));
+        out += std::format("{:08X}", word);
+    }
+    return out + std::format(":{:04X}", port);
+}
+
+void test_procfs_net_address() {
+    using pex::procfs::format_net_address;
+
+    // Round trip through the kernel's encoding, on any host byte order.
+    CHECK_EQ(format_net_address(kernel_net_hex(AF_INET6, "::1", 631), true), "[::1]:631");
+    CHECK_EQ(format_net_address(kernel_net_hex(AF_INET6, "2001:db8::1", 443), true),
+             "[2001:db8::1]:443");
+    CHECK_EQ(format_net_address(kernel_net_hex(AF_INET6, "fe80::1c2b:3cff:fe4d:5e6f", 22), true),
+             "[fe80::1c2b:3cff:fe4d:5e6f]:22");
+    CHECK_EQ(format_net_address(kernel_net_hex(AF_INET6, "::ffff:192.168.1.20", 8080), true),
+             "[::ffff:192.168.1.20]:8080");
+    CHECK_EQ(format_net_address(kernel_net_hex(AF_INET, "127.0.0.1", 53), false), "127.0.0.1:53");
+    CHECK_EQ(format_net_address(kernel_net_hex(AF_INET, "192.168.1.20", 443), false),
+             "192.168.1.20:443");
+
+    // Literal lines from a little-endian (x86_64) /proc/net/tcp{,6}. The old
+    // decoder byte-swapped each word and showed ::1 as "::1.0.0.0".
+    if constexpr (std::endian::native == std::endian::little) {
+        CHECK_EQ(format_net_address("00000000000000000000000001000000:0277", true), "[::1]:631");
+        CHECK_EQ(format_net_address("B80D0120000000000000000001000000:01BB", true),
+                 "[2001:db8::1]:443");
+        CHECK_EQ(format_net_address("0100007F:0035", false), "127.0.0.1:53");
+    }
+
+    // Wildcards and malformed input.
+    CHECK_EQ(format_net_address("00000000000000000000000000000000:0016", true), "[::]:22");
+    CHECK_EQ(format_net_address("00000000:0000", false), "0.0.0.0:0");
+    CHECK_EQ(format_net_address("1234:0050", true), "[::]:80");          // short address
+    CHECK_EQ(format_net_address("0000000000000000000000000000000G:0050", true), "[::]:80");
+    CHECK_EQ(format_net_address("no-colon", false), "no-colon");
+}
 #endif
 
 } // namespace
@@ -308,8 +493,10 @@ int main() {
     test_history_store();
     test_csv_export_formula_injection(tmpdir);
     test_snapshot_diff();
+    test_tree_recycled_parent_pids();
 #ifdef __linux__
     test_procfs_thread_stat();
+    test_procfs_net_address();
 #endif
 
     std::printf("%d checks, %d failure(s)\n", g_checks, g_failures);

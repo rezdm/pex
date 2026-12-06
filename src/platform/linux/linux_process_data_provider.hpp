@@ -22,6 +22,7 @@ public:
     std::vector<MemoryMapInfo> get_memory_maps(int pid) override;
     std::vector<EnvironmentVariable> get_environment_variables(int pid) override;
     std::vector<LibraryInfo> get_libraries(int pid) override;
+    std::vector<LibraryInfo> get_library_paths(int pid) override;
 
     std::vector<ParseError> get_recent_errors() override;
     void clear_errors() override;
