@@ -19,7 +19,7 @@ namespace pex {
 struct ProcessInfo {
     // Core fields (available on all platforms)
     int pid = 0;
-    int parent_pid = 0;
+    int parent_pid = 0;             // -1 = reported parent PID was recycled (set by DataStore)
     std::string name;
     std::string command_line;
     std::string executable_path;

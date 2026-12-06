@@ -257,20 +257,35 @@ void DataStore::collect_data() {
         nodes[node->info.pid] = std::move(node);
     }
 
-    // Find root nodes
+    // Split into roots and parent -> children links. A link is kept only if the
+    // parent is present and did not start AFTER the child: a parent younger
+    // than its child means the reported parent PID was recycled. Windows never
+    // re-parents orphans and keeps the dead parent's PID, and on any OS a PID
+    // reused during a non-atomic scan can do the same. Kept, such a link hangs
+    // the process under an unrelated newer process, and two stale links can
+    // form a parent cycle (A -> B -> A) that no root reaches, silently dropping
+    // both processes and their subtrees from the tree and process_map. Strict
+    // '>' so coarse (e.g. whole-second) equal times keep the link; an unknown
+    // (zero) start time never breaks one. A broken link also resets parent_pid
+    // to -1, so UI code that walks parent_pid agrees with the tree.
+    constexpr std::chrono::system_clock::time_point kUnknownStart{};
     std::set<int> root_pids;
-    for (auto& [pid, node] : nodes) {
-        if (int ppid = node->info.parent_pid; ppid == pid || nodes.find(ppid) == nodes.end()) {
-            root_pids.insert(pid);
-        }
-    }
-
-    // Build children map
     std::unordered_map<int, std::vector<int>> children_map;
     for (auto& [pid, node] : nodes) {
-        if (int ppid = node->info.parent_pid; ppid != pid && nodes.find(ppid) != nodes.end()) {
-            children_map[ppid].push_back(pid);
+        ProcessInfo& info = node->info;
+        const auto parent_it = info.parent_pid == pid ? nodes.end() : nodes.find(info.parent_pid);
+        if (parent_it == nodes.end()) {
+            root_pids.insert(pid);
+            continue;
         }
+        const auto parent_start = parent_it->second->info.start_time;
+        if (info.start_time != kUnknownStart && parent_start != kUnknownStart &&
+            parent_start > info.start_time) {
+            info.parent_pid = -1;  // Recycled parent PID: not our real parent
+            root_pids.insert(pid);
+            continue;
+        }
+        children_map[info.parent_pid].push_back(pid);
     }
 
     // Deterministic sibling order: the unordered_map iteration above is
