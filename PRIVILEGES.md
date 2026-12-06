@@ -18,6 +18,25 @@ foreign processes, and pex collects data by polling only.
 Do **not** make the binary setuid root: it would run the whole GUI/rendering
 stack as root, which is exactly what the recipes below avoid.
 
+### Treat an elevated pex as near-root
+
+pex is meant for administrators and advanced users who are trusted with other
+users' processes. Anyone who can run an elevated pex can read every process's
+command line and environment variables (which often hold passwords and tokens),
+see its open files and sockets, and, with `cap_kill` / `proc_owner`, kill it.
+
+The file-read privileges (`cap_dac_read_search` on Linux, `file_dac_read` on
+Solaris) are not limited to `/proc`: they apply to every file pex opens. pex
+finds its own config file through environment variables the user controls
+(`XDG_CONFIG_HOME`, `HOME`), so a user who can run an elevated pex can also get
+it to read files they could not read otherwise, such as root-only
+`key=value` config files. pex deliberately does not try to fence this off.
+
+So grant elevation only to people you would trust with that access. On a
+machine shared with other people, use the group-restricted recipe (Linux) or
+the per-user profile (Solaris) below. With `sudo` (FreeBSD, macOS) pex runs as
+plain root anyway.
+
 Throughout, `/opt/pex/pex` and `/opt/pex/pexc` stand for wherever you
 installed the binaries — adjust paths.
 
@@ -56,8 +75,10 @@ Capabilities used:
 3. Run `pex` normally (no sudo). Select a root-owned process — the Files /
    Network / Environment tabs should now be populated.
 
-Caveat: the capabilities apply to **anyone who can execute the file**. On a
-machine with other human accounts, use Option 2.
+Caveat: the capabilities apply to **anyone who can execute the file**, and
+amount to near-root read access (see
+[Treat an elevated pex as near-root](#treat-an-elevated-pex-as-near-root)).
+On a machine with other human accounts, use Option 2.
 
 Note: `setcap` must be re-applied after every rebuild/reinstall of the binary
 (the capability lives in the file's extended attributes).
