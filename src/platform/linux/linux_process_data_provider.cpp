@@ -40,6 +40,10 @@ std::vector<LibraryInfo> LinuxProcessDataProvider::get_libraries(int pid) {
     return ProcfsReader::get_libraries(pid);
 }
 
+std::vector<LibraryInfo> LinuxProcessDataProvider::get_library_paths(int pid) {
+    return ProcfsReader::get_libraries(pid, /*with_resident_size=*/false);
+}
+
 std::vector<ParseError> LinuxProcessDataProvider::get_recent_errors() {
     return reader_.get_recent_errors();
 }

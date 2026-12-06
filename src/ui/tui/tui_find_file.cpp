@@ -104,7 +104,7 @@ void TuiApp::start_find_scan() {
                     batch.push_back({pid, name, fh.type, fh.path});
                 }
             }
-            for (const auto& lib : find_provider_->get_libraries(pid)) {
+            for (const auto& lib : find_provider_->get_library_paths(pid)) {
                 if (to_lower_copy(lib.path).find(query) != std::string::npos) {
                     batch.push_back({pid, name, "library", lib.path});
                 }

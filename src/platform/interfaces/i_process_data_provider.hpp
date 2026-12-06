@@ -23,6 +23,10 @@ public:
     virtual std::vector<MemoryMapInfo> get_memory_maps(int pid) = 0;
     virtual std::vector<EnvironmentVariable> get_environment_variables(int pid) = 0;
     virtual std::vector<LibraryInfo> get_libraries(int pid) = 0;
+    // The same list for bulk scans that only need paths (find open file /
+    // handle over every process): implementations may skip costly extras such
+    // as per-library resident size. Default: the full get_libraries().
+    virtual std::vector<LibraryInfo> get_library_paths(const int pid) { return get_libraries(pid); }
 
     virtual std::vector<ParseError> get_recent_errors() = 0;
     virtual void clear_errors() = 0;

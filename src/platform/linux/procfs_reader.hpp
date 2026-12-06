@@ -28,7 +28,9 @@ public:
 
     static std::vector<EnvironmentVariable> get_environment_variables(int pid);
 
-    static std::vector<LibraryInfo> get_libraries(int pid);
+    // with_resident_size=false reads /proc/<pid>/maps instead of smaps: much
+    // cheaper (no page-table walk), but LibraryInfo::resident_size stays 0.
+    static std::vector<LibraryInfo> get_libraries(int pid, bool with_resident_size = true);
 
     // Error reporting
     std::vector<ParseError> get_recent_errors() const;
