@@ -8,12 +8,17 @@
 #include "../src/core/services/snapshot_diff.hpp"
 #ifdef __linux__
 #include "../src/platform/linux/procfs/procfs_stat_parse.hpp"
+#include "../src/platform/linux/procfs/procfs_net_parse.hpp"
+#include <arpa/inet.h>
 #endif
 
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -284,6 +289,54 @@ void test_procfs_thread_stat() {
     const auto h = parse_thread_stat("1 (x) R 1 2 3");
     CHECK_EQ(h.processor, -1);
 }
+
+// Encode an address the way the kernel prints it in /proc/net/tcp{,6}:
+// every 32-bit word of the address, read straight from memory (host byte
+// order), as %08X. Lets the decode test run on any endianness.
+std::string kernel_net_hex(const int family, const char* text, const unsigned port) {
+    unsigned char bytes[16] = {};
+    inet_pton(family, text, bytes);
+    const int words = family == AF_INET6 ? 4 : 1;
+    std::string out;
+    for (int i = 0; i < words; i++) {
+        uint32_t word = 0;
+        std::memcpy(&word, bytes + i * 4, sizeof(word));
+        out += std::format("{:08X}", word);
+    }
+    return out + std::format(":{:04X}", port);
+}
+
+void test_procfs_net_address() {
+    using pex::procfs::format_net_address;
+
+    // Round trip through the kernel's encoding, on any host byte order.
+    CHECK_EQ(format_net_address(kernel_net_hex(AF_INET6, "::1", 631), true), "[::1]:631");
+    CHECK_EQ(format_net_address(kernel_net_hex(AF_INET6, "2001:db8::1", 443), true),
+             "[2001:db8::1]:443");
+    CHECK_EQ(format_net_address(kernel_net_hex(AF_INET6, "fe80::1c2b:3cff:fe4d:5e6f", 22), true),
+             "[fe80::1c2b:3cff:fe4d:5e6f]:22");
+    CHECK_EQ(format_net_address(kernel_net_hex(AF_INET6, "::ffff:192.168.1.20", 8080), true),
+             "[::ffff:192.168.1.20]:8080");
+    CHECK_EQ(format_net_address(kernel_net_hex(AF_INET, "127.0.0.1", 53), false), "127.0.0.1:53");
+    CHECK_EQ(format_net_address(kernel_net_hex(AF_INET, "192.168.1.20", 443), false),
+             "192.168.1.20:443");
+
+    // Literal lines from a little-endian (x86_64) /proc/net/tcp{,6}. The old
+    // decoder byte-swapped each word and showed ::1 as "::1.0.0.0".
+    if constexpr (std::endian::native == std::endian::little) {
+        CHECK_EQ(format_net_address("00000000000000000000000001000000:0277", true), "[::1]:631");
+        CHECK_EQ(format_net_address("B80D0120000000000000000001000000:01BB", true),
+                 "[2001:db8::1]:443");
+        CHECK_EQ(format_net_address("0100007F:0035", false), "127.0.0.1:53");
+    }
+
+    // Wildcards and malformed input.
+    CHECK_EQ(format_net_address("00000000000000000000000000000000:0016", true), "[::]:22");
+    CHECK_EQ(format_net_address("00000000:0000", false), "0.0.0.0:0");
+    CHECK_EQ(format_net_address("1234:0050", true), "[::]:80");          // short address
+    CHECK_EQ(format_net_address("0000000000000000000000000000000G:0050", true), "[::]:80");
+    CHECK_EQ(format_net_address("no-colon", false), "no-colon");
+}
 #endif
 
 } // namespace
@@ -310,6 +363,7 @@ int main() {
     test_snapshot_diff();
 #ifdef __linux__
     test_procfs_thread_stat();
+    test_procfs_net_address();
 #endif
 
     std::printf("%d checks, %d failure(s)\n", g_checks, g_failures);

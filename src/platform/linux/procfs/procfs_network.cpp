@@ -1,12 +1,10 @@
 #include "../procfs_reader.hpp"
+#include "procfs_net_parse.hpp"
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <set>
 #include <charconv>
-#include <format>
-#include <arpa/inet.h>
-#include <netinet/in.h>
 
 namespace fs = std::filesystem;
 
@@ -20,41 +18,6 @@ std::map<uint64_t, NetworkConnectionInfo> ProcfsReader::parse_net_file(const std
 
     std::string line;
     std::getline(file, line); // Skip header
-
-    auto parse_address = [](const std::string& hex_addr, const bool is_ipv6) -> std::string {
-        const size_t colon_pos = hex_addr.find(':');
-        if (colon_pos == std::string::npos) return hex_addr;
-
-        const std::string ip_hex = hex_addr.substr(0, colon_pos);
-        const std::string port_hex = hex_addr.substr(colon_pos + 1);
-
-        unsigned int port = 0;
-        std::from_chars(port_hex.data(), port_hex.data() + port_hex.size(), port, 16);
-
-        if (is_ipv6) {
-            if (ip_hex.size() != 32) {
-                return "[::]:" + std::to_string(port);
-            }
-
-            struct in6_addr addr{};
-            for (int i = 0; i < 4; i++) {
-                uint32_t word = 0;
-                std::from_chars(ip_hex.data() + i * 8, ip_hex.data() + i * 8 + 8, word, 16);
-                addr.s6_addr32[i] = htonl(word);
-            }
-
-            char buf[INET6_ADDRSTRLEN];
-            if (inet_ntop(AF_INET6, &addr, buf, sizeof(buf))) {
-                return std::format("[{}]:{}", buf, port);
-            }
-            return "[::]:" + std::to_string(port);
-        } else {
-            unsigned int ip = 0;
-            std::from_chars(ip_hex.data(), ip_hex.data() + ip_hex.size(), ip, 16);
-            const auto bytes = reinterpret_cast<unsigned char*>(&ip);
-            return std::format("{}.{}.{}.{}:{}", bytes[0], bytes[1], bytes[2], bytes[3], port);
-        }
-    };
 
     static const char* tcp_states[] = {
         "", "ESTABLISHED", "SYN_SENT", "SYN_RECV", "FIN_WAIT1", "FIN_WAIT2",
@@ -83,8 +46,8 @@ std::map<uint64_t, NetworkConnectionInfo> ProcfsReader::parse_net_file(const std
 
         NetworkConnectionInfo conn;
         conn.protocol = protocol;
-        conn.local_endpoint = parse_address(local_addr, is_ipv6);
-        conn.remote_endpoint = parse_address(remote_addr, is_ipv6);
+        conn.local_endpoint = procfs::format_net_address(local_addr, is_ipv6);
+        conn.remote_endpoint = procfs::format_net_address(remote_addr, is_ipv6);
         conn.inode = inode;
 
         if (protocol.starts_with("tcp")) {

@@ -57,7 +57,11 @@ std::string format_endpoint(bool v6, const struct in_addr& a4,
         inet_ntop(AF_INET, &a4, ip, sizeof(ip));
     }
     const uint16_t port = ntohs(static_cast<uint16_t>(port_net & 0xffff));
-    return std::string(ip) + ":" + (port ? std::to_string(port) : "*");
+    const std::string port_str = port ? std::to_string(port) : "*";
+    // Bracket IPv6 like the other backends ("[fe80::1]:443"); bare
+    // "fe80::1:443" is ambiguous to read.
+    return v6 ? "[" + std::string(ip) + "]:" + port_str
+              : std::string(ip) + ":" + port_str;
 }
 
 std::string basename_of(const std::string& path) {
