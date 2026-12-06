@@ -37,9 +37,7 @@ jobs:
       run: cmake --build build -j$(nproc)
 
     - name: Verify binaries
-      run: |
-        test -f build/pex && echo "pex: OK"
-        test -f build/pexc && echo "pexc: OK"
+      run: ls -l build/pex build/pexc
 
     - name: Run unit tests
       run: ./build/pex_tests
@@ -77,9 +75,7 @@ jobs:
       run: cmake --build build -j$(nproc)
 
     - name: Verify binaries
-      run: |
-        test -f build/pex && echo "pex: OK"
-        test -f build/pexc && echo "pexc: OK"
+      run: ls -l build/pex build/pexc
 
     - name: Run unit tests
       run: ./build/pex_tests
@@ -117,12 +113,14 @@ jobs:
       run: cmake --build build -j$(nproc)
 
     - name: Verify binaries
-      run: |
-        test -f build/pexc.exe && echo "pexc.exe: OK"
+      run: ls -l build/pexc.exe
+
+    - name: Run unit tests
+      run: ./build/pex_tests.exe
 
   # macOS (Darwin) via the native macos-latest runner (Apple clang / libc++).
-  # TUI + core for now (uses the SDK's ncurses); the Metal GUI is added later,
-  # so GUI is off here. Also the C++23 (std::format) toolchain-floor check.
+  # Metal GUI + TUI (the TUI uses the SDK's ncurses). Also the libc++ side of
+  # the C++23 (std::format) toolchain check.
   build-macos:
     name: macOS (Metal GUI + TUI)
     runs-on: macos-latest
@@ -137,9 +135,7 @@ jobs:
       run: cmake --build build -j$(sysctl -n hw.ncpu)
 
     - name: Verify binaries
-      run: |
-        test -f build/pex  && echo "pex (Metal GUI): OK"
-        test -f build/pexc && echo "pexc (TUI): OK"
+      run: ls -l build/pex build/pexc
 
     - name: Run unit tests
       run: ./build/pex_tests
@@ -179,9 +175,7 @@ jobs:
       run: cmake --build build -j$(nproc)
 
     - name: Verify binaries
-      run: |
-        test -f build/pex && echo "pex: OK"
-        test -f build/pexc && echo "pexc: OK"
+      run: ls -l build/pex build/pexc
 
     - name: Run unit tests
       run: ./build/pex_tests
@@ -219,9 +213,7 @@ jobs:
       run: cmake --build build -j$(nproc)
 
     - name: Verify binaries
-      run: |
-        test -f build/pex && echo "pex: OK"
-        test -f build/pexc && echo "pexc: OK"
+      run: ls -l build/pex build/pexc
 
     - name: Run unit tests
       run: ./build/pex_tests
@@ -275,7 +267,7 @@ jobs:
           apk add --no-cache build-base cmake git linux-headers ncurses-dev
           cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_GUI=OFF
           cmake --build build -j$(nproc)
-          test -f build/pexc && echo "pexc: OK"
+          ls -l build/pexc
           ./build/pex_tests
         '
 
@@ -297,10 +289,10 @@ jobs:
             libX11 libXrandr libXinerama libXcursor libXi xorgproto \
             ncurses
         run: |
+          set -e
           cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build -j$(sysctl -n hw.ncpu)
-          test -f build/pex && echo "pex: OK"
-          test -f build/pexc && echo "pexc: OK"
+          ls -l build/pex build/pexc
           ./build/pex_tests
           ccache --show-stats
 
@@ -328,9 +320,8 @@ jobs:
           pkg install x11/library/libxi || true
           pkg install library/mesa || true
         run: |
-          export PATH="/usr/gcc/*/bin:$PATH"
+          set -e
           cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_NCURSES=ON
           cmake --build build -j$(psrinfo -p)
-          test -f build/pex && echo "pex: OK"
-          test -f build/pexc && echo "pexc: OK"
+          ls -l build/pex build/pexc
           ./build/pex_tests
