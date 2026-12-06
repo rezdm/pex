@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <format>
 #include <map>
+#include <set>
 #include <vector>
 
 namespace pex {
@@ -105,9 +106,13 @@ KillResult WindowsProcessKiller::kill_process_tree(const int pid, bool /*force*/
     // Collect descendants (children first via post-order)
     std::vector<DWORD> order;
     std::vector<DWORD> stack{root};
+    // The creation-time guard below does not break a parent cycle between two
+    // processes with equal times (e.g. both 0 = unreadable), so track visited.
+    std::set<DWORD> visited;
     while (!stack.empty()) {
         const DWORD p = stack.back();
         stack.pop_back();
+        if (!visited.insert(p).second) continue;
         order.push_back(p);
         if (const auto it = children.find(p); it != children.end()) {
             for (const DWORD child : it->second) {
