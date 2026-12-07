@@ -52,7 +52,7 @@ struct ProcessInfo {
     uint64_t start_token = 0;
 
     // CPU time counters (platform-specific units, used for delta calculations)
-    // Linux: jiffies (clock ticks), Windows: 100ns intervals, macOS: mach time
+    // Linux: jiffies (clock ticks), Windows: 100ns intervals, macOS: CLK_TCK ticks
     // These are cumulative counters - only the delta between snapshots is meaningful
     uint64_t user_time = 0;
     uint64_t kernel_time = 0;

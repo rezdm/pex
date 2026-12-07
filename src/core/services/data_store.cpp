@@ -236,8 +236,10 @@ void DataStore::collect_data() {
             switch (ev.type) {
                 case ProcessEventType::Fork:
                     new_snapshot->fork_events++;
-                    // Born since the last poll and not yet seen in a snapshot
-                    if (!current_pids.contains(ev.pid) &&
+                    // Born since the last poll and not yet seen in a snapshot.
+                    // pid 0 = child unknown (macOS: it exited before the
+                    // event source could identify it), nothing to track.
+                    if (ev.pid > 0 && !current_pids.contains(ev.pid) &&
                         !previous_proc_counters_.contains(ev.pid)) {
                         forked_unseen_pids_.insert(ev.pid);
                     }
