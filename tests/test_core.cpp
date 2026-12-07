@@ -283,6 +283,20 @@ bool is_tree_root(const pex::DataSnapshot& snap, const int pid) {
     return false;
 }
 
+// Every PID in the published tree, with repeats, for "exactly once" checks.
+void collect_tree_pids(const pex::ProcessNode& node, std::vector<int>& out) {
+    out.push_back(node.info.pid);
+    for (const auto& c : node.children) collect_tree_pids(*c, out);
+}
+
+bool tree_has_each_pid_once(const pex::DataSnapshot& snap, std::vector<int> expected) {
+    std::vector<int> seen;
+    for (const auto& r : snap.process_tree) collect_tree_pids(*r, seen);
+    std::ranges::sort(seen);
+    std::ranges::sort(expected);
+    return seen == expected && snap.process_map.size() == expected.size();
+}
+
 void test_tree_recycled_parent_pids() {
     using namespace std::chrono_literals;
     const auto t0 = std::chrono::system_clock::time_point{} + 1'000'000s;
@@ -340,6 +354,73 @@ void test_tree_recycled_parent_pids() {
     CHECK_EQ(published_parent(*snap, 900), 800);
 
     CHECK_EQ(snap->process_tree.size(), size_t{3});  // 1, 600, 1000
+    CHECK(tree_has_each_pid_once(*snap, {1, 1000, 500, 1100, 600, 700, 800, 900, 950, 960}));
+}
+
+void test_tree_equal_time_cycles() {
+    using namespace std::chrono_literals;
+    const auto t0 = std::chrono::system_clock::time_point{} + 1'000'000s;
+    auto proc = [](const int pid, const int ppid, const std::chrono::system_clock::time_point start) {
+        pex::ProcessInfo p;
+        p.pid = pid;
+        p.parent_pid = ppid;
+        p.start_time = start;
+        p.thread_count = 1;
+        return p;
+    };
+    // Parent cycles the start-time check can't resolve (equal or unknown
+    // times), each with a descendant. They used to vanish from the tree and
+    // process_map while still being counted (issue #117).
+    const auto snap = collect_once({
+        proc(1, 0, t0),
+        proc(2001, 2000, t0 + 5s),
+        proc(2000, 2001, t0 + 5s),
+        proc(2002, 2001, t0 + 6s),
+        proc(3001, 3000, {}),
+        proc(3000, 3001, {}),
+        proc(3002, 3000, t0),
+        proc(4000, 4001, t0 + 9s),  // Known time beats unknown when cutting
+        proc(4001, 4000, {}),
+    });
+    CHECK(snap != nullptr);
+    if (!snap) return;
+    CHECK_EQ(snap->process_count, 9);
+    CHECK(tree_has_each_pid_once(*snap, {1, 2000, 2001, 2002, 3000, 3001, 3002, 4000, 4001}));
+    // Cut at the oldest member (ties: lowest PID); the rest hangs from it
+    CHECK(is_tree_root(*snap, 2000));
+    CHECK(is_tree_child(*snap, 2001, 2000));
+    CHECK(is_tree_child(*snap, 2002, 2001));
+    CHECK_EQ(published_parent(*snap, 2000), -1);
+    CHECK(is_tree_root(*snap, 3000));
+    CHECK(is_tree_child(*snap, 3001, 3000));
+    CHECK(is_tree_child(*snap, 3002, 3000));
+    CHECK(is_tree_root(*snap, 4000));
+    CHECK(is_tree_child(*snap, 4001, 4000));
+}
+
+void test_refresh_interval_shortening() {
+    FakeProcessProvider procs;
+    pex::ProcessInfo p;
+    p.pid = 1;
+    procs.processes = {p};
+    FakeSystemProvider sys;
+    pex::DataStore store(&procs, &sys);
+    store.set_refresh_interval(4000);
+    store.start();
+    std::shared_ptr<pex::DataSnapshot> first;
+    for (int i = 0; i < 500 && !(first && !first->process_map.empty()); i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        first = store.get_snapshot();
+    }
+    // Shortening the interval takes effect now, not after the old 4 s (#124)
+    store.set_refresh_interval(100);
+    bool refreshed = false;
+    for (int i = 0; i < 100 && !refreshed; i++) {  // up to ~1 s
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        refreshed = store.get_snapshot() != first;
+    }
+    store.stop();
+    CHECK(refreshed);
 }
 
 void test_snapshot_diff() {
@@ -702,6 +783,8 @@ int main() {
     test_csv_export_formula_injection(tmpdir);
     test_snapshot_diff();
     test_tree_recycled_parent_pids();
+    test_tree_equal_time_cycles();
+    test_refresh_interval_shortening();
     test_tree_kill_helper();
     test_kill_dialog_controller();
 #ifdef __linux__

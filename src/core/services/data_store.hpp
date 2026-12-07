@@ -146,6 +146,7 @@ private:
     std::atomic<bool> force_refresh_{false};  // For refresh_now() to wake thread
     std::atomic<bool> refresh_pending_{false};  // Queue refresh while paused
     std::atomic<int> refresh_interval_ms_{1000};
+    bool interval_changed_ = false;  // Guarded by cv_mutex_; set by set_refresh_interval()
     std::condition_variable cv_;
     std::mutex cv_mutex_;
 
