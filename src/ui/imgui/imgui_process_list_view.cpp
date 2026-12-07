@@ -227,7 +227,8 @@ void ImGuiApp::render_process_tree_node(ProcessNode& node, const int depth,
     const std::string label = std::format("{}##{}", node.info.name, node.info.pid);
     const bool is_open = ImGui::TreeNodeEx(label.c_str(), flags);
 
-    if (ImGui::IsItemClicked()) {
+    const bool label_clicked = ImGui::IsItemClicked();
+    if (label_clicked) {
         view_model_.process_list.selected_pid = node.info.pid;
         refresh_selected_details();
     }
@@ -289,13 +290,16 @@ void ImGuiApp::render_process_tree_node(ProcessNode& node, const int depth,
     // the tree label, handled above so the arrow still toggles expand), and
     // open the history popup on a double-click anywhere in the row — issue #92
     // previously only the name cell responded to double-click.
-    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
+    // AllowWhenBlockedByActiveItem: clicking the name makes the tree node the
+    // active item, and the window then reports itself as not hovered, so a
+    // double-click on the name never reached this check (issue #127).
+    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
         const ImVec2 mouse_pos = ImGui::GetMousePos();
         const float win_x = ImGui::GetWindowPos().x;
         const float win_w = ImGui::GetWindowWidth();
         if (mouse_pos.x >= win_x && mouse_pos.x <= win_x + win_w &&
             mouse_pos.y >= row_y_min && mouse_pos.y <= row_y_max) {
-            if (ImGui::IsMouseClicked(0) && !ImGui::IsItemClicked()) {
+            if (ImGui::IsMouseClicked(0) && !label_clicked) {
                 view_model_.process_list.selected_pid = node.info.pid;
                 refresh_selected_details();
             }

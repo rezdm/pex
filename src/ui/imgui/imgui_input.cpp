@@ -109,6 +109,24 @@ void ImGuiApp::handle_keyboard_navigation() {
 
     if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) return;
 
+    // Shortcuts shown in the menus (issue #127). Not while a text field has
+    // the keyboard (typing 't' or Delete in the search box) or a dialog is up.
+    const ImGuiIO& io = ImGui::GetIO();
+    if (!io.WantTextInput && !view_model_.kill_dialog.is_visible &&
+        !io.KeyCtrl && !io.KeyAlt && !io.KeySuper) {
+        if (ImGui::IsKeyPressed(ImGuiKey_T, false) && !io.KeyShift) {
+            pl.is_tree_view = !pl.is_tree_view;
+            return;
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_Delete, false) && current_data_) {
+            if (const auto it = current_data_->process_map.find(pl.selected_pid);
+                it != current_data_->process_map.end()) {
+                request_kill_process(it->second->info, io.KeyShift);  // Shift: whole tree
+            }
+            return;
+        }
+    }
+
     const auto visible_items = get_visible_items();
     if (visible_items.empty()) return;
 

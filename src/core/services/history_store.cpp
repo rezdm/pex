@@ -13,6 +13,7 @@ HistoryStore::HistoryStore(const size_t max_samples)
 void HistoryStore::record(const DataSnapshot& snapshot) {
     HistorySample sample;
     sample.wall_time = std::chrono::system_clock::now();
+    sample.snapshot_time = snapshot.timestamp;
     sample.cpu_usage = static_cast<float>(snapshot.cpu_usage);
     sample.memory_used = snapshot.memory_used;
     sample.memory_total = snapshot.memory_total;
@@ -123,6 +124,7 @@ ProcessHistorySeries HistoryStore::get_series(const std::vector<ProcessInstance>
             series.per_cpu_user[c].push_back(c < s.per_cpu_user.size() ? s.per_cpu_user[c] : 0.0f);
             series.per_cpu_kernel[c].push_back(c < s.per_cpu_system.size() ? s.per_cpu_system[c] : 0.0f);
         }
+        series.last_snapshot_time = s.snapshot_time;
     }
 
     return series;

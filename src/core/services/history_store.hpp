@@ -44,6 +44,7 @@ struct ProcessSample {
 // One tick of recorded history: system aggregates + all process samples.
 struct HistorySample {
     std::chrono::system_clock::time_point wall_time;
+    std::chrono::steady_clock::time_point snapshot_time;  // DataSnapshot::timestamp
     float cpu_usage = 0.0f;
     int64_t memory_used = 0;
     int64_t memory_total = 0;
@@ -62,6 +63,9 @@ struct ProcessHistorySeries {
     std::vector<float> memory_percent;
     std::vector<std::vector<float>> per_cpu_user;    // [cpu][tick] system-wide
     std::vector<std::vector<float>> per_cpu_kernel;  // [cpu][tick] system-wide
+    // DataSnapshot::timestamp of the newest sample included; a live view
+    // appending to the series continues after it (issue #127).
+    std::chrono::steady_clock::time_point last_snapshot_time{};
 };
 
 // Metric selector for aggregation/series queries

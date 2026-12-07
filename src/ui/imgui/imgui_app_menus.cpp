@@ -67,7 +67,7 @@ void ImGuiApp::render_menu_bar() {
                     request_kill_process(selected->info, false);
                 }
             }
-            if (ImGui::MenuItem("Kill Tree...", nullptr, false, selected != nullptr)) {
+            if (ImGui::MenuItem("Kill Tree...", "Shift+Delete", false, selected != nullptr)) {
                 if (selected) {
                     request_kill_process(selected->info, true);
                 }
