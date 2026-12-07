@@ -591,7 +591,8 @@ std::vector<MemoryMapInfo> SolarisProcessDataProvider::get_memory_maps(int pid) 
             // pr_mapname is a fixed-size array, not guaranteed NUL-terminated
             const char* const name_end = std::find(pmap.pr_mapname,
                                                    pmap.pr_mapname + sizeof(pmap.pr_mapname), '\0');
-            const std::string object_name(pmap.pr_mapname, name_end);
+            const std::string object_name(pmap.pr_mapname,
+                                          static_cast<size_t>(name_end - pmap.pr_mapname));
             mm.pathname = resolve(object_name);
         } else {
             mm.pathname = "[anon]";
