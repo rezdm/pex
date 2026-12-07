@@ -1,61 +1,23 @@
 #include "imgui_app.hpp"
+#include "../common/kill_dialog_controller.hpp"
 #include "imgui.h"
 
 namespace pex {
 
-void ImGuiApp::request_kill_process(const int pid, const std::string& name, const bool is_tree) {
-    auto& kd = view_model_.kill_dialog;
-    kd.target_pid = pid;
-    kd.target_name = name;
-    // Capture the start-time token now: the dialog can stay open indefinitely
-    // and the killer refuses to signal a recycled PID.
-    kd.target_token = killer_->process_start_token(pid);
-    kd.is_tree_kill = is_tree;
-    kd.error_message.clear();
-    kd.show_force_option = false;
-    kd.is_visible = true;
+void ImGuiApp::request_kill_process(const ProcessInfo& info, const bool is_tree) {
+    kill_dialog::open(view_model_.kill_dialog, *killer_, info, is_tree);
 }
 
 void ImGuiApp::execute_kill(const bool force) {
-    auto& kd = view_model_.kill_dialog;
-    if (kd.target_pid <= 0) return;
-
-    // No start-time token means the process was already gone (or unreadable)
-    // when the dialog opened. Signaling now would hit whatever has since
-    // recycled the PID with no way to verify identity — the exact hazard the
-    // token guards against — so refuse rather than let the killer skip the
-    // check on a null token.
-    if (!kd.target_token) {
-        kd.error_message = "Process no longer exists (its PID may have been reused). Kill aborted.";
-        kd.show_force_option = false;
-        return;
-    }
-
-    KillResult result;
-    if (kd.is_tree_kill) {
-        result = killer_->kill_process_tree(kd.target_pid, force, kd.target_token);
-    } else {
-        result = killer_->kill_process(kd.target_pid, force, kd.target_token);
-    }
-
-    if (result.success && !result.process_still_running) {
-        kd.is_visible = false;
-        return;
-    }
-
-    if (!result.error_message.empty()) {
-        kd.error_message = result.error_message;
-    }
-
-    if (result.process_still_running && !force) {
-        kd.show_force_option = true;
-    }
+    kill_dialog::execute(view_model_.kill_dialog, *killer_, force);
 }
 
 void ImGuiApp::render_kill_confirmation_dialog() {
-    auto& [is_visible, target_pid, target_name, target_token,
-           is_tree_kill, error_message, show_force_option] = view_model_.kill_dialog;
-    (void)target_token;  // Consumed by execute_kill()
+    auto& kd = view_model_.kill_dialog;
+    bool& is_visible = kd.is_visible;
+    const int target_pid = kd.target_pid;
+    const std::string& target_name = kd.target_name;
+    const std::string& error_message = kd.error_message;
     if (!is_visible) return;
 
     ImGui::OpenPopup("Kill Confirmation");
@@ -72,7 +34,7 @@ void ImGuiApp::render_kill_confirmation_dialog() {
             return;
         }
 
-        if (is_tree_kill) {
+        if (kd.is_tree_kill) {
             ImGui::TextWrapped("Are you sure you want to terminate the process tree?");
             ImGui::Spacing();
             ImGui::Text("Root process: %s (PID %d)", target_name.c_str(), target_pid);
@@ -97,7 +59,22 @@ void ImGuiApp::render_kill_confirmation_dialog() {
         ImGui::Separator();
         ImGui::Spacing();
 
-        if (show_force_option) {
+        if (!kd.graceful_available) {
+            // Windows: no SIGTERM stage, TerminateProcess ends it at once (#114)
+            ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.2f, 1.0f),
+                "The process is ended immediately and cannot save its work.");
+            ImGui::Spacing();
+            if (ImGui::Button("Terminate Now", ImVec2(140, 0))) {
+                execute_kill(true);
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("TerminateProcess - immediate, no cleanup");
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel", ImVec2(100, 0))) {
+                is_visible = false;
+            }
+        } else if (kd.show_force_option) {
             if (ImGui::Button("Force Kill", ImVec2(120, 0))) {
                 execute_kill(true);
             }
@@ -130,7 +107,7 @@ void ImGuiApp::render_kill_confirmation_dialog() {
 
         ImGui::Spacing();
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-        ImGui::TextWrapped("Note: Killing other users' processes requires root or CAP_KILL.");
+        ImGui::TextWrapped("Note: Killing other users' processes requires elevated privileges.");
         ImGui::PopStyleColor();
 
         ImGui::EndPopup();

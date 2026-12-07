@@ -6,12 +6,15 @@
 #include "../src/core/services/history_store.hpp"
 #include "../src/core/services/settings.hpp"
 #include "../src/core/services/snapshot_diff.hpp"
+#include "../src/platform/common/tree_kill.hpp"
+#include "../src/ui/common/kill_dialog_controller.hpp"
 #ifdef __linux__
 #include "../src/platform/linux/procfs/procfs_stat_parse.hpp"
 #include "../src/platform/linux/procfs/procfs_net_parse.hpp"
 #include <arpa/inet.h>
 #endif
 
+#include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cstdio>
@@ -21,10 +24,13 @@
 #include <format>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -473,6 +479,208 @@ void test_procfs_net_address() {
 
 } // namespace
 
+// A fake process table for tree_kill::run(): which PIDs exist, which ignore
+// SIGTERM or refuse signals, and the order signals arrived in.
+struct FakeProcTable {
+    struct Proc {
+        uint64_t token = 0;
+        bool alive = true;
+        bool ignores_term = false;
+        bool denied = false;
+    };
+    std::map<int, Proc> procs;
+    std::vector<int> sent;
+
+    pex::tree_kill::Ops ops() {
+        pex::tree_kill::Ops o;
+        o.token_of = [this](const int pid) -> std::optional<uint64_t> {
+            const auto it = procs.find(pid);
+            if (it == procs.end() || !it->second.alive) return std::nullopt;
+            return it->second.token;
+        };
+        o.is_zombie = [](int) { return false; };
+        o.send = [this](const int pid, const bool force) {
+            const auto it = procs.find(pid);
+            if (it == procs.end() || !it->second.alive) return ESRCH;
+            if (it->second.denied) return EPERM;
+            sent.push_back(pid);
+            if (force || !it->second.ignores_term) it->second.alive = false;
+            return 0;
+        };
+        o.term_wait = o.kill_wait = o.poll_interval = std::chrono::milliseconds(1);
+        return o;
+    }
+};
+
+size_t index_of(const std::vector<int>& v, const int x) {
+    return static_cast<size_t>(std::find(v.begin(), v.end(), x) - v.begin());
+}
+
+void test_tree_kill_helper() {
+    using pex::tree_kill::ProcEntry;
+    using pex::tree_kill::run;
+    // Leaves first even when PIDs have wrapped (children numerically lower
+    // than their parents): sorting by PID got this wrong (issue #116).
+    {
+        FakeProcTable t;
+        t.procs = {{500, {5}}, {100, {1}}, {50, {2}}, {700, {7}}};
+        const std::vector<ProcEntry> scan = {{500, 1, 5}, {100, 500, 1}, {50, 100, 2}, {700, 500, 7}};
+        const auto r = run(500, 5, scan, {}, false, t.ops());
+        CHECK(r.success);
+        CHECK(!r.process_still_running);
+        CHECK_EQ(t.sent.size(), 4u);
+        CHECK(index_of(t.sent, 50) < index_of(t.sent, 100));
+        CHECK(index_of(t.sent, 100) < index_of(t.sent, 500));
+        CHECK(index_of(t.sent, 700) < index_of(t.sent, 500));
+    }
+    // A child that ignores SIGTERM is reported, not hidden behind the root's
+    // exit; Force Kill then reaches it after it was reparented to init.
+    {
+        FakeProcTable t;
+        t.procs = {{10, {100}}, {20, {200, true, true}}};
+        const auto r = run(10, 100, {{10, 1, 100}, {20, 10, 200}}, {}, false, t.ops());
+        CHECK(r.success);
+        CHECK(r.process_still_running);
+        CHECK_EQ(r.survivors.size(), 1u);
+        CHECK(r.survivors.size() == 1 && r.survivors[0].pid == 20 && r.survivors[0].token == 200);
+        CHECK(r.error_message.find("1 of 2") != std::string::npos);
+
+        const std::vector<ProcEntry> after = {{20, 1, 200}};  // Root gone, child reparented
+        const auto missing = run(10, 100, after, {}, true, t.ops());
+        CHECK(!missing.success);  // Without the survivors there's nothing to do
+        const auto forced = run(10, 100, after, r.survivors, true, t.ops());
+        CHECK(forced.success);
+        CHECK(!forced.process_still_running);
+        CHECK(!t.procs[20].alive);
+    }
+    // Root PID reused since it was displayed: nothing is signalled
+    {
+        FakeProcTable t;
+        t.procs = {{10, {999}}, {20, {200}}};
+        const auto r = run(10, 100, {{10, 1, 999}, {20, 10, 200}}, {}, false, t.ops());
+        CHECK(!r.success);
+        CHECK(t.sent.empty());
+        CHECK(r.error_message.find("reused") != std::string::npos);
+    }
+    // A parent cycle from a non-atomic scan terminates, each PID signalled once
+    {
+        FakeProcTable t;
+        t.procs = {{30, {3}}, {31, {4}}};
+        const auto r = run(30, 3, {{30, 31, 3}, {31, 30, 4}}, {}, false, t.ops());
+        CHECK(r.success);
+        CHECK_EQ(t.sent.size(), 2u);
+    }
+    // A refused signal is a partial failure; a recycled victim is skipped
+    {
+        FakeProcTable t;
+        t.procs = {{10, {100}}, {20, {200, true, false, true}}, {21, {555}}};
+        const auto r = run(10, 100, {{10, 1, 100}, {20, 10, 200}, {21, 10, 210}}, {}, false, t.ops());
+        CHECK(!r.success);
+        CHECK(r.error_message.find("could not be signalled") != std::string::npos);
+        CHECK_EQ(index_of(t.sent, 21), t.sent.size());  // Token 210 != live 555: left alone
+    }
+}
+
+class FakeKiller final : public pex::IProcessKiller {
+public:
+    std::optional<uint64_t> live_token;
+    pex::KillResult next;
+    bool graceful = true;
+    std::optional<uint64_t> last_token;
+    std::vector<pex::KillTarget> last_also;
+    bool last_force = false;
+    int calls = 0;
+
+    std::optional<uint64_t> process_start_token(int) override { return live_token; }
+    pex::KillResult kill_process(int, const bool force, const std::optional<uint64_t> token) override {
+        calls++;
+        last_force = force;
+        last_token = token;
+        return next;
+    }
+    pex::KillResult kill_process_tree(int, const bool force, const std::optional<uint64_t> token,
+                                      const std::vector<pex::KillTarget>& also) override {
+        calls++;
+        last_force = force;
+        last_token = token;
+        last_also = also;
+        return next;
+    }
+    bool supports_graceful_kill() const override { return graceful; }
+};
+
+void test_kill_dialog_controller() {
+    namespace kd_ = pex::kill_dialog;
+    pex::ProcessInfo info;
+    info.pid = 42;
+    info.name = "victim";
+    info.start_token = 111;
+
+    // The token comes from the displayed snapshot, not a live lookup: a live
+    // lookup authorizes whatever process has reused the PID (issue #112).
+    {
+        FakeKiller k;
+        k.live_token = 222;
+        pex::KillDialogViewModel kd;
+        kd_::open(kd, k, info, false);
+        CHECK(kd.is_visible);
+        CHECK(kd.target_token == std::optional<uint64_t>(111));
+        kd_::execute(kd, k, false);
+        CHECK(k.last_token == std::optional<uint64_t>(111));
+    }
+    // A refused SIGTERM keeps its message and offers no pointless Force Kill (#128)
+    {
+        FakeKiller k;
+        k.next = {false, true, "Permission denied.", {}};
+        pex::KillDialogViewModel kd;
+        kd_::open(kd, k, info, false);
+        kd_::execute(kd, k, false);
+        CHECK(kd.is_visible);
+        CHECK(!kd.show_force_option);
+        CHECK_EQ(kd.error_message, std::string("Permission denied."));
+    }
+    // Tree survivors are kept and handed back on Force Kill (#116)
+    {
+        FakeKiller k;
+        k.next = {true, true, "SIGTERM sent.", {{20, 7}}};
+        pex::KillDialogViewModel kd;
+        kd_::open(kd, k, info, true);
+        kd_::execute(kd, k, false);
+        CHECK(kd.show_force_option);
+        k.next = {true, false, {}, {}};
+        kd_::execute(kd, k, true);
+        CHECK(k.last_force);
+        CHECK(k.last_also.size() == 1 && k.last_also[0].pid == 20 && k.last_also[0].token == 7);
+        CHECK(!kd.is_visible);  // Clean result closes the dialog
+    }
+    // Windows: no graceful stage, so no SIGTERM-then-Force sequence (#114)
+    {
+        FakeKiller k;
+        k.graceful = false;
+        k.next = {true, true, "still running", {}};
+        pex::KillDialogViewModel kd;
+        kd_::open(kd, k, info, false);
+        CHECK(!kd.graceful_available);
+        kd_::execute(kd, k, true);
+        CHECK(!kd.show_force_option);
+    }
+    // Unknown snapshot token: fall back to a live lookup; none at all: refuse
+    {
+        FakeKiller k;
+        pex::ProcessInfo unknown = info;
+        unknown.start_token = 0;
+        k.live_token = 333;
+        pex::KillDialogViewModel kd;
+        kd_::open(kd, k, unknown, false);
+        CHECK(kd.target_token == std::optional<uint64_t>(333));
+        k.live_token.reset();
+        kd_::open(kd, k, unknown, false);
+        kd_::execute(kd, k, false);
+        CHECK_EQ(k.calls, 0);
+        CHECK(kd.is_visible);
+    }
+}
+
 int main() {
     // Private scratch area for files the tests create (portable: no mkdtemp,
     // which is POSIX-only and rooted at /tmp).
@@ -494,6 +702,8 @@ int main() {
     test_csv_export_formula_injection(tmpdir);
     test_snapshot_diff();
     test_tree_recycled_parent_pids();
+    test_tree_kill_helper();
+    test_kill_dialog_controller();
 #ifdef __linux__
     test_procfs_thread_stat();
     test_procfs_net_address();

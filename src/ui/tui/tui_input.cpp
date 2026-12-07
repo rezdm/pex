@@ -26,15 +26,18 @@ bool TuiApp::handle_input(int ch) {
         return true;
     }
 
-    // Debounce: ignore input for a few frames after showing dialogs
-    if (dialog_debounce_ > 0) {
-        dialog_debounce_--;
-        // Still consume mouse events to prevent queue buildup
-        if (ch == KEY_MOUSE) {
-            MEVENT event;
-            getmouse(&event);
+    // Just after Help or Kill opened: only cancel keys count (issue #115)
+    if ((show_help_ || view_model_.kill_dialog.is_visible) &&
+        std::chrono::steady_clock::now() < dialog_guard_until_) {
+        const bool is_cancel = ch == 27 ||
+            (view_model_.kill_dialog.is_visible && (ch == 'n' || ch == 'N'));
+        if (!is_cancel) {
+            if (ch == KEY_MOUSE) {  // Still drain mouse events
+                MEVENT event;
+                getmouse(&event);
+            }
+            return false;
         }
-        return false;  // Nothing changed while debouncing
     }
 
     // Help overlay takes priority
@@ -75,8 +78,7 @@ bool TuiApp::handle_input(int ch) {
         case '?':
         case KEY_F(1):
             show_help_ = true;
-            flushinp();  // Clear any pending input
-            dialog_debounce_ = 5;  // Ignore input for 5 frames
+            arm_dialog_guard();
             return true;
 
         case '/':

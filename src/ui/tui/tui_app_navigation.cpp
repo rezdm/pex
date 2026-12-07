@@ -1,4 +1,5 @@
 #include "tui_app.hpp"
+#include "../common/kill_dialog_controller.hpp"
 #include <algorithm>
 #include <functional>
 
@@ -205,54 +206,18 @@ void TuiApp::prev_tab() {
     details_scroll_offset_ = 0;
 }
 
-void TuiApp::request_kill_process(int pid, const std::string& name, bool is_tree) {
-    view_model_.kill_dialog.is_visible = true;
-    view_model_.kill_dialog.target_pid = pid;
-    view_model_.kill_dialog.target_name = name;
-    // Capture the start-time token now: the dialog can stay open indefinitely
-    // and the killer refuses to signal a recycled PID.
-    view_model_.kill_dialog.target_token = killer_->process_start_token(pid);
-    view_model_.kill_dialog.is_tree_kill = is_tree;
-    view_model_.kill_dialog.error_message.clear();
-    view_model_.kill_dialog.show_force_option = false;
-    flushinp();  // Clear any pending input
-    dialog_debounce_ = 5;  // Ignore input for 5 frames
+void TuiApp::arm_dialog_guard() {
+    flushinp();  // Drop keys typed before the dialog appeared
+    dialog_guard_until_ = std::chrono::steady_clock::now() + kDialogGuard;
 }
 
-void TuiApp::execute_kill(bool force) {
-    auto& kd = view_model_.kill_dialog;
+void TuiApp::request_kill_process(const ProcessInfo& info, const bool is_tree) {
+    kill_dialog::open(view_model_.kill_dialog, *killer_, info, is_tree);
+    arm_dialog_guard();
+}
 
-    // No start-time token means the process was already gone (or unreadable)
-    // when the dialog opened; signaling now could hit a recycled PID
-    // unverified, so refuse rather than let the killer skip the check.
-    if (!kd.target_token) {
-        kd.error_message = "Process no longer exists (PID may be reused)";
-        kd.show_force_option = false;
-        return;
-    }
-
-    KillResult result;
-    if (kd.is_tree_kill) {
-        result = killer_->kill_process_tree(kd.target_pid, force, kd.target_token);
-    } else {
-        result = killer_->kill_process(kd.target_pid, force, kd.target_token);
-    }
-
-    // A delivered-but-not-yet-effective SIGTERM is reported as
-    // success=true AND process_still_running=true. Only close on a clean
-    // termination; otherwise fall through to offer the SIGKILL escalation
-    // (issue #80 — previously testing success first made this unreachable,
-    // unlike the GUI which requires success && !process_still_running).
-    if (result.success && !result.process_still_running) {
-        kd.is_visible = false;
-        kd.target_pid = -1;
-    } else if (result.process_still_running && !force) {
-        // SIGTERM delivered but the process is still alive: offer force kill
-        kd.show_force_option = true;
-        kd.error_message = "Process still running after SIGTERM";
-    } else {
-        kd.error_message = result.error_message;
-    }
+void TuiApp::execute_kill(const bool force) {
+    kill_dialog::execute(view_model_.kill_dialog, *killer_, force);
 }
 
 void TuiApp::collect_tree_pids(const ProcessNode* node, std::vector<int>& pids) {

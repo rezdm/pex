@@ -62,12 +62,12 @@ void ImGuiApp::render_menu_bar() {
 
             if (ImGui::MenuItem("Kill Process...", "Delete", false, selected != nullptr)) {
                 if (selected) {
-                    request_kill_process(selected->info.pid, selected->info.name, false);
+                    request_kill_process(selected->info, false);
                 }
             }
             if (ImGui::MenuItem("Kill Tree...", nullptr, false, selected != nullptr)) {
                 if (selected) {
-                    request_kill_process(selected->info.pid, selected->info.name, true);
+                    request_kill_process(selected->info, true);
                 }
             }
             ImGui::EndMenu();
@@ -138,12 +138,12 @@ void ImGuiApp::render_toolbar() {
     }
 
     if (ImGui::Button("Kill") && selected) {
-        request_kill_process(selected->info.pid, selected->info.name, false);
+        request_kill_process(selected->info, false);
     }
     ImGui::SameLine();
 
     if (ImGui::Button("Kill Tree") && selected) {
-        request_kill_process(selected->info.pid, selected->info.name, true);
+        request_kill_process(selected->info, true);
     }
 }
 

@@ -86,7 +86,7 @@ private:
     static std::string format_time(std::chrono::system_clock::time_point tp);
 
     // Kill functionality
-    void request_kill_process(int pid, const std::string& name, bool is_tree);
+    void request_kill_process(const ProcessInfo& info, bool is_tree);
     void execute_kill(bool force);
     static void collect_tree_pids(const ProcessNode* node, std::vector<int>& pids);
 

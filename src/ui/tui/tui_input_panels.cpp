@@ -1,4 +1,5 @@
 #include "tui_app.hpp"
+#include "../common/kill_dialog_controller.hpp"
 #include "tui_colors.hpp"
 #include <algorithm>
 
@@ -93,14 +94,14 @@ void TuiApp::handle_process_list_input(int ch) {
         case 'K':  // Kill process tree
             if (pl.selected_pid > 0 && current_data_ && current_data_->process_map.contains(pl.selected_pid)) {
                 const auto* node = current_data_->process_map.at(pl.selected_pid);
-                request_kill_process(pl.selected_pid, node->info.name, true);
+                request_kill_process(node->info, true);
             }
             break;
 
         case 'x':  // Kill process (single)
             if (pl.selected_pid > 0 && current_data_ && current_data_->process_map.contains(pl.selected_pid)) {
                 const auto* node = current_data_->process_map.at(pl.selected_pid);
-                request_kill_process(pl.selected_pid, node->info.name, false);
+                request_kill_process(node->info, false);
             }
             break;
 
@@ -262,14 +263,17 @@ void TuiApp::handle_kill_dialog_input(int ch) {
     switch (ch) {
         case 'y':
         case 'Y':
-            execute_kill(kd.show_force_option);
+            // Never confirm a dialog the user can't see: too small a terminal
+            // means no target and no action on screen (issue #115)
+            if (kill_dialog_on_screen_) {
+                execute_kill(kd.show_force_option || !kd.graceful_available);
+            }
             break;
 
         case 'n':
         case 'N':
         case 27:  // Escape
-            kd.is_visible = false;
-            kd.target_pid = -1;
+            kill_dialog::close(kd);
             break;
         // Ignore other keys
         default:
