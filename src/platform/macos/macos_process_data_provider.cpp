@@ -1,6 +1,8 @@
 #include "macos_process_data_provider.hpp"
 
 #include <libproc.h>
+#include <mach/kern_return.h>
+#include <mach/mach_time.h>
 #include <sys/proc_info.h>
 #include <sys/sysctl.h>
 #include <pwd.h>
@@ -39,6 +41,13 @@ MacosProcessDataProvider::MacosProcessDataProvider() {
         clock_ticks_ = t;
         ns_per_tick_ = 1000000000ULL / static_cast<uint64_t>(t);
     }
+    // proc_taskinfo CPU times are Mach absolute-time units: 1 unit = 1 ns on
+    // Intel, but 125/3 ns on Apple Silicon (issue #121).
+    if (mach_timebase_info_data_t tb{}; mach_timebase_info(&tb) == KERN_SUCCESS &&
+                                        tb.numer != 0 && tb.denom != 0) {
+        timebase_numer_ = tb.numer;
+        timebase_denom_ = tb.denom;
+    }
     int argmax = 0;
     size_t len = sizeof(argmax);
     if (sysctlbyname("kern.argmax", &argmax, &len, nullptr, 0) == 0 && argmax > 0) {
@@ -58,6 +67,12 @@ void MacosProcessDataProvider::add_error(const std::string& context, const std::
 
 uint64_t MacosProcessDataProvider::ns_to_ticks(uint64_t ns) const {
     return ns_per_tick_ ? ns / ns_per_tick_ : 0;
+}
+
+uint64_t MacosProcessDataProvider::mach_to_ns(const uint64_t mach_time) const {
+    // Split so the multiplication can't overflow for long-running processes
+    return (mach_time / timebase_denom_) * timebase_numer_ +
+           (mach_time % timebase_denom_) * timebase_numer_ / timebase_denom_;
 }
 
 std::string MacosProcessDataProvider::get_username(uint32_t uid) {
@@ -112,8 +127,15 @@ bool MacosProcessDataProvider::fill_from_libproc(int pid, int64_t total_memory, 
         info.virtual_memory = static_cast<int64_t>(ti.pti_virtual_size);
         info.thread_count = ti.pti_threadnum;
         info.priority = ti.pti_priority;
-        info.user_time = ns_to_ticks(ti.pti_total_user);
-        info.kernel_time = ns_to_ticks(ti.pti_total_system);
+        // pti_total_* are Mach time units, not nanoseconds (issue #121)
+        info.user_time = ns_to_ticks(mach_to_ns(ti.pti_total_user));
+        info.kernel_time = ns_to_ticks(mach_to_ns(ti.pti_total_system));
+        // pbi_status says SRUN for nearly every live process (the BSD layer
+        // doesn't track sleep on macOS). Use the task's count of runnable
+        // threads instead, so 'R' (and the running count) means something.
+        if (bi.pbi_status == kSRUN) {
+            info.state_char = ti.pti_numrunning > 0 ? 'R' : 'S';
+        }
     }
 
     if (total_memory > 0 && info.resident_memory > 0) {
@@ -236,8 +258,17 @@ std::optional<ProcessInfo> MacosProcessDataProvider::get_process_info(int pid, i
 }
 
 std::vector<ParseError> MacosProcessDataProvider::get_recent_errors() {
+    // Only the last 10 seconds, like the other backends: an old error stayed
+    // in the status bar forever (issue #121).
     std::lock_guard lock(errors_mutex_);
-    return recent_errors_;
+    const auto cutoff = std::chrono::steady_clock::now() - std::chrono::seconds(10);
+    std::vector<ParseError> result;
+    for (const auto& err : recent_errors_) {
+        if (err.timestamp > cutoff) {
+            result.push_back(err);
+        }
+    }
+    return result;
 }
 
 void MacosProcessDataProvider::clear_errors() {
