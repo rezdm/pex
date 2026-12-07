@@ -25,9 +25,10 @@ bool matches_search_term(const ProcessInfo& info, const std::string& search_lowe
 
 void ImGuiApp::collect_visible_items(ProcessNode* node, std::vector<ProcessNode*>& items,
                                      const bool show_kernel_threads) {
-    if (!show_kernel_threads && node->info.is_kernel_thread) return;
-    items.push_back(node);
-    if (node->is_expanded) {
+    // A hidden kernel thread hides only itself, not user processes below it (#119)
+    const bool hidden = !show_kernel_threads && node->info.is_kernel_thread;
+    if (!hidden) items.push_back(node);
+    if (hidden || node->is_expanded) {
         for (auto& child : node->children) {
             collect_visible_items(child.get(), items, show_kernel_threads);
         }

@@ -20,11 +20,13 @@ void TuiApp::collect_visible_items(ProcessNode* node, std::vector<ProcessNode*>&
                                    const std::set<int>& collapsed,
                                    const bool show_kernel_threads) {
     if (!node) return;
-    if (!show_kernel_threads && node->info.is_kernel_thread) return;
+    // A hidden kernel thread hides only itself: user processes below it (e.g.
+    // Linux user-mode helpers under kthreadd, Solaris init under sched) are
+    // listed under the nearest visible ancestor (issue #119).
+    const bool hidden = !show_kernel_threads && node->info.is_kernel_thread;
+    if (!hidden) items.push_back(node);
 
-    items.push_back(node);
-
-    if (const bool is_collapsed = collapsed.contains(node->info.pid); !is_collapsed) {
+    if (hidden || !collapsed.contains(node->info.pid)) {
         for (const auto& child : node->children) {
             collect_visible_items(child.get(), items, collapsed, show_kernel_threads);
         }
@@ -111,8 +113,9 @@ std::vector<ProcessNode*> TuiApp::find_matching_processes() const {
     // threads are excluded so search cannot land on an invisible row.
     const bool show_kernel = view_model_.process_list.show_kernel_threads;
     std::function<void(ProcessNode*)> visit = [&](ProcessNode* node) {
-        if (!show_kernel && node->info.is_kernel_thread) return;
-        if (matches_search(node->info)) {
+        // Skip hidden kernel threads themselves, not their descendants (#119)
+        const bool hidden = !show_kernel && node->info.is_kernel_thread;
+        if (!hidden && matches_search(node->info)) {
             matches.push_back(node);
         }
         for (const auto& child : node->children) {

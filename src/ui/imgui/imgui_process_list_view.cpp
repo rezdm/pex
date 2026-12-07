@@ -181,8 +181,16 @@ void ImGuiApp::render_ghost_row(const ProcessInfo& info) {
 
 void ImGuiApp::render_process_tree_node(ProcessNode& node, const int depth,
         const std::unordered_map<int, std::vector<const ProcessInfo*>>& ghost_children) {
-    // Kernel threads hidden: skip the node and its (kernel) subtree
-    if (!view_model_.process_list.show_kernel_threads && node.info.is_kernel_thread) return;
+    // Kernel threads hidden: skip the node itself, but not user processes
+    // below it (Linux user-mode helpers under kthreadd, Solaris init under
+    // sched), which take its place in the tree (issue #119).
+    if (!view_model_.process_list.show_kernel_threads && node.info.is_kernel_thread) {
+        for (auto& child : node.children) {
+            render_process_tree_node(*child, depth, ghost_children);
+        }
+        render_ghost_children(node.info.pid, ghost_children);
+        return;
+    }
 
     ImGui::PushID(node.info.pid);
     ImGui::TableNextRow();
@@ -355,8 +363,8 @@ void ImGuiApp::render_process_list() {
         std::vector<ProcessNode*> flat_list;
         std::function<void(ProcessNode*)> flatten;
         flatten = [&](ProcessNode* node) {
-            if (!show_kernel && node->info.is_kernel_thread) return;
-            flat_list.push_back(node);
+            // Hidden kernel threads hide only themselves (#119)
+            if (show_kernel || !node->info.is_kernel_thread) flat_list.push_back(node);
             for (auto& child : node->children) {
                 flatten(child.get());
             }
