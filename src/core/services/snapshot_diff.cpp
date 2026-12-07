@@ -17,14 +17,20 @@ SnapshotDiff compute_snapshot_diff(std::shared_ptr<const DataSnapshot> previous,
     // green on launch; an empty baseline is treated as "no baseline".
     if (previous->process_map.empty()) return diff;
 
+    // A PID held by a different process instance than a tick ago (the PID was
+    // reused in between) is an exit plus an arrival, not "unchanged" (#118).
+    const auto same_instance = [](const auto& map, const int pid, const ProcessInfo& info) {
+        const auto it = map.find(pid);
+        return it != map.end() && same_start_token(it->second->info.start_token, info.start_token);
+    };
     for (const auto& [pid, node] : current->process_map) {
-        if (!previous->process_map.contains(pid)) {
+        if (!same_instance(previous->process_map, pid, node->info)) {
             diff.new_pids.insert(pid);
         }
     }
 
     for (const auto& [pid, node] : previous->process_map) {
-        if (!current->process_map.contains(pid)) {
+        if (!same_instance(current->process_map, pid, node->info)) {
             diff.exited_processes.push_back(&node->info);
         }
     }

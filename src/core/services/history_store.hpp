@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -13,9 +14,25 @@ namespace pex {
 
 struct DataSnapshot;
 
+// One process instance: a PID plus its start token (ProcessInfo::start_token),
+// so a later process that reuses the PID is kept apart (issue #118).
+// start_token 0 = unknown, which matches any instance of the PID.
+struct ProcessInstance {
+    int pid = 0;
+    uint64_t start_token = 0;
+    bool operator==(const ProcessInstance&) const = default;
+};
+
+struct ProcessInstanceHash {
+    size_t operator()(const ProcessInstance& p) const noexcept {
+        return std::hash<uint64_t>{}((p.start_token * 0x9E3779B97F4A7C15ULL) ^ static_cast<uint32_t>(p.pid));
+    }
+};
+
 // Compact per-process sample recorded every collection tick.
 struct ProcessSample {
     int pid = 0;
+    uint64_t start_token = 0;
     float cpu_user_percent = 0.0f;    // Share of all cores (0-100)
     float cpu_kernel_percent = 0.0f;  // Share of all cores (0-100)
     float memory_percent = 0.0f;
@@ -58,7 +75,8 @@ enum class HistoryMetric {
 // Per-process aggregate over a window of ticks ("top consumers", issue #9)
 struct ProcessAggregate {
     int pid = 0;
-    std::string name;       // Last-known process name
+    uint64_t start_token = 0;  // Aggregates are per process instance (#118)
+    std::string name;       // Last-known name of this instance
     float avg_cpu = 0.0f;   // Averaged over the whole window (absent ticks = 0)
     float peak_cpu = 0.0f;
     float avg_mem = 0.0f;
@@ -88,9 +106,10 @@ public:
     // at a since-changed interval (issue #86).
     [[nodiscard]] size_t count_since(std::chrono::system_clock::time_point oldest) const;
 
-    // Summed series for a set of PIDs (e.g. a process subtree), most recent
-    // max_points ticks. Ticks where none of the PIDs existed contribute 0.
-    [[nodiscard]] ProcessHistorySeries get_series(const std::vector<int>& pids,
+    // Summed series for a set of processes (e.g. a subtree), most recent
+    // max_points ticks. Ticks where none of them existed contribute 0; samples
+    // of an earlier process that held one of the PIDs are not counted.
+    [[nodiscard]] ProcessHistorySeries get_series(const std::vector<ProcessInstance>& processes,
                                                   size_t max_points) const;
 
     // Per-process aggregates over the most recent max_samples ticks.
@@ -98,9 +117,9 @@ public:
     // window with 100% CPU averages 50%) - the "who ate my CPU" semantics.
     [[nodiscard]] std::vector<ProcessAggregate> aggregate(size_t max_samples) const;
 
-    // Single-metric series for one PID over the most recent max_points ticks
-    // (oldest -> newest, 0 where the PID did not exist). For sparklines.
-    [[nodiscard]] std::vector<float> get_metric_series(int pid, HistoryMetric metric,
+    // Single-metric series for one process over the most recent max_points
+    // ticks (oldest -> newest, 0 where it did not exist). For sparklines.
+    [[nodiscard]] std::vector<float> get_metric_series(ProcessInstance process, HistoryMetric metric,
                                                        size_t max_points) const;
 
     // Export everything to two CSV files next to each other:
@@ -115,7 +134,8 @@ private:
     mutable std::mutex mutex_;
     std::deque<HistorySample> samples_;
     size_t max_samples_;
-    std::unordered_map<int, std::string> process_names_;  // pid -> last-known name
+    // Last-known name per process instance
+    std::unordered_map<ProcessInstance, std::string, ProcessInstanceHash> process_names_;
 };
 
 } // namespace pex

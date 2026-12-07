@@ -99,8 +99,9 @@ void ImGuiApp::render_history_view() {
 
             history_sparklines_.clear();
             for (const auto& agg : history_aggregates_) {
-                history_sparklines_[agg.pid] =
-                    history_->get_metric_series(agg.pid, to_metric(metric), window_ticks);
+                const ProcessInstance instance{agg.pid, agg.start_token};
+                history_sparklines_[instance] =
+                    history_->get_metric_series(instance, to_metric(metric), window_ticks);
             }
 
             history_cache_time_ = now;
@@ -126,9 +127,16 @@ void ImGuiApp::render_history_view() {
                 ? history_->sample_count() : window_ticks, history_->sample_count());
 
             for (const auto& agg : history_aggregates_) {
-                const bool alive = current_data_ && current_data_->process_map.contains(agg.pid);
+                // Alive only if the PID still belongs to this instance (#118)
+                bool alive = false;
+                if (current_data_) {
+                    const auto live = current_data_->process_map.find(agg.pid);
+                    alive = live != current_data_->process_map.end() &&
+                            same_start_token(live->second->info.start_token, agg.start_token);
+                }
 
-                ImGui::PushID(agg.pid);
+                // Two instances of one PID can both be listed: ID by instance
+                ImGui::PushID(std::format("{}:{}", agg.pid, agg.start_token).c_str());
                 ImGui::TableNextRow();
 
                 ImGui::TableNextColumn();
@@ -152,7 +160,7 @@ void ImGuiApp::render_history_view() {
                 ImGui::Text("%d", agg.pid);
 
                 ImGui::TableNextColumn();
-                if (const auto it = history_sparklines_.find(agg.pid);
+                if (const auto it = history_sparklines_.find({agg.pid, agg.start_token});
                         it != history_sparklines_.end() && !it->second.empty()) {
                     const float peak = metric_peak(agg, history_metric_idx_);
                     ImGui::PushStyleColor(ImGuiCol_PlotLines, ImVec4(0.4f, 0.7f, 1.0f, 1.0f));

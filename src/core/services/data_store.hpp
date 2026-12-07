@@ -164,6 +164,7 @@ private:
 
     // Per-process cumulative counters from the previous tick
     struct ProcCounters {
+        uint64_t start_token = 0;  // Instance the counters belong to (#118)
         uint64_t user_time = 0;
         uint64_t kernel_time = 0;
         uint64_t io_read_bytes = 0;

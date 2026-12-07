@@ -145,14 +145,14 @@ void test_history_store() {
     CHECK_EQ(hs.sample_count(), size_t{3});
 
     // Metric series: oldest -> newest, cpu = user + kernel
-    const auto series = hs.get_metric_series(1, pex::HistoryMetric::Cpu, 10);
+    const auto series = hs.get_metric_series({1}, pex::HistoryMetric::Cpu, 10);
     CHECK_EQ(series.size(), size_t{3});
     if (series.size() == 3) {
         CHECK_EQ(series.front(), 30.0f);  // 20 + 10
         CHECK_EQ(series.back(), 60.0f);   // 40 + 20
     }
     // Absent PID yields zeros, not gaps
-    const auto absent = hs.get_metric_series(999, pex::HistoryMetric::Cpu, 10);
+    const auto absent = hs.get_metric_series({999}, pex::HistoryMetric::Cpu, 10);
     CHECK_EQ(absent.size(), size_t{3});
     if (!absent.empty()) CHECK_EQ(absent.back(), 0.0f);
 
@@ -167,7 +167,7 @@ void test_history_store() {
     }
 
     // Summed series for a PID set
-    const auto ps = hs.get_series({1}, 10);
+    const auto ps = hs.get_series({{1, 0}}, 10);
     CHECK_EQ(ps.cpu_user.size(), size_t{3});
     if (!ps.cpu_user.empty()) CHECK_EQ(ps.cpu_user.back(), 40.0f);
 
@@ -197,6 +197,46 @@ void test_csv_export_formula_injection(const std::string& tmpdir) {
 
     const std::string sys_csv = read_whole_file(base + "-system.csv");
     CHECK(sys_csv.find("cpu_usage_pct") != std::string::npos);
+}
+
+// One PID, two process instances (the PID was reused): history, export and
+// the snapshot diff must keep them apart (issue #118).
+void test_pid_reuse_instances(const std::string& tmpdir) {
+    auto with_token = [](const std::string& name, const double cpu, const uint64_t token) {
+        auto snap = std::make_shared<pex::DataSnapshot>(make_snapshot(5, name, cpu, 1.0));
+        snap->process_map[5]->info.start_token = token;
+        return snap;
+    };
+    const auto old_snap = with_token("old-proc", 50.0, 100);
+    const auto new_snap = with_token("new-proc", 10.0, 200);
+
+    pex::HistoryStore hs(10);
+    hs.record(*old_snap);
+    hs.record(*new_snap);
+
+    const auto aggs = hs.aggregate(10);
+    CHECK_EQ(aggs.size(), size_t{2});
+    for (const auto& a : aggs) {
+        CHECK_EQ(a.present_ticks, size_t{1});
+        CHECK(a.start_token == 100 ? a.name == "old-proc" : a.name == "new-proc");
+    }
+    // The new process's history doesn't include its predecessor's samples
+    const auto series = hs.get_metric_series({5, 200}, pex::HistoryMetric::Cpu, 10);
+    CHECK(series.size() == 2 && series[0] == 0.0f && series[1] == 15.0f);
+    const auto both = hs.get_series({{5, 0}}, 10);  // Unknown token: any instance
+    CHECK(both.cpu_user.size() == 2 && both.cpu_user[0] == 50.0f);
+
+    // Each CSV row carries the name of the instance sampled at that tick
+    std::string error;
+    CHECK(hs.export_csv(tmpdir + "/reuse", error));
+    const std::string csv = read_whole_file(tmpdir + "/reuse-processes.csv");
+    CHECK(csv.find("\"old-proc\"") != std::string::npos);
+    CHECK(csv.find("\"new-proc\"") != std::string::npos);
+
+    // The diff reports the old instance as exited and the new one as new
+    const auto diff = pex::compute_snapshot_diff(old_snap, new_snap.get());
+    CHECK(diff.new_pids.contains(5));
+    CHECK(diff.exited_processes.size() == 1 && diff.exited_processes[0]->name == "old-proc");
 }
 
 // Snapshot with an arbitrary set of PIDs (flat tree) for diff tests
@@ -781,6 +821,7 @@ int main() {
     test_settings_roundtrip(tmpdir);
     test_history_store();
     test_csv_export_formula_injection(tmpdir);
+    test_pid_reuse_instances(tmpdir);
     test_snapshot_diff();
     test_tree_recycled_parent_pids();
     test_tree_equal_time_cycles();

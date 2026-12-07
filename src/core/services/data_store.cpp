@@ -186,7 +186,10 @@ void DataStore::collect_data() {
     unsigned int proc_count = system_provider_->get_processor_count();
     for (auto& proc : processes) {
         current_pids.insert(proc.pid);
-        if (auto it = previous_proc_counters_.find(proc.pid); it != previous_proc_counters_.end()) {
+        // Same PID but another process instance (PID reused since the last
+        // tick): its counters are no baseline for this one (issue #118).
+        if (auto it = previous_proc_counters_.find(proc.pid);
+            it != previous_proc_counters_.end() && same_start_token(it->second.start_token, proc.start_token)) {
             const ProcCounters& prev = it->second;
             const bool counters_valid = proc.user_time >= prev.user_time && proc.kernel_time >= prev.kernel_time;
             if (counters_valid && total_cpu_delta > 0) {
@@ -211,7 +214,7 @@ void DataStore::collect_data() {
                 proc.io_write_rate = static_cast<double>(proc.io_write_bytes - prev.io_write_bytes) / elapsed_sec;
             }
         }
-        previous_proc_counters_[proc.pid] = {proc.user_time, proc.kernel_time,
+        previous_proc_counters_[proc.pid] = {proc.start_token, proc.user_time, proc.kernel_time,
                                              proc.io_read_bytes, proc.io_write_bytes};
     }
 

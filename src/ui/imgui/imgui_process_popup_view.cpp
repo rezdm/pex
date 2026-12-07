@@ -32,7 +32,16 @@ void ImGuiApp::update_popup_history() {
                 }
             }
             if (!backfill_pids.empty()) {
-                auto series = history_->get_series(backfill_pids, ProcessPopupViewModel::kHistorySize);
+                // With start tokens, so history of an earlier process that
+                // held one of these PIDs is not drawn as theirs (#118)
+                std::vector<ProcessInstance> backfill;
+                backfill.reserve(backfill_pids.size());
+                for (const int pid : backfill_pids) {
+                    const auto node = current_data_->process_map.find(pid);
+                    backfill.push_back({pid, node != current_data_->process_map.end()
+                                                 ? node->second->info.start_token : 0});
+                }
+                auto series = history_->get_series(backfill, ProcessPopupViewModel::kHistorySize);
                 pp.cpu_user_history = std::move(series.cpu_user);
                 pp.cpu_kernel_history = std::move(series.cpu_kernel);
                 pp.memory_history = std::move(series.memory_percent);
