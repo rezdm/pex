@@ -40,7 +40,16 @@ struct ProcessInfo {
 
     int thread_count = 0;
     int priority = 0;
+    // Process start, at the best precision the OS reports (only compared,
+    // never displayed). Default-constructed = unknown.
     std::chrono::system_clock::time_point start_time;
+
+    // Native identity of this process instance, in the same units as
+    // IProcessKiller::process_start_token(): Linux start time in clock ticks
+    // since boot, Windows creation FILETIME, macOS/FreeBSD start time in
+    // microseconds, Solaris in nanoseconds. With the PID it tells a process
+    // apart from a later one that reuses its PID. 0 = unknown.
+    uint64_t start_token = 0;
 
     // CPU time counters (platform-specific units, used for delta calculations)
     // Linux: jiffies (clock ticks), Windows: 100ns intervals, macOS: mach time
@@ -57,6 +66,12 @@ struct ProcessInfo {
     double io_read_rate = 0.0;
     double io_write_rate = 0.0;
 };
+
+// True when two start tokens may name the same process instance: equal, or
+// at least one unknown (0), since an unreadable start can't prove a change.
+[[nodiscard]] constexpr bool same_start_token(const uint64_t a, const uint64_t b) {
+    return a == 0 || b == 0 || a == b;
+}
 
 struct ThreadInfo {
     int64_t tid = 0;                // Thread ID (macOS Mach thread IDs are 64-bit; narrowing to int made them negative — issue #95)

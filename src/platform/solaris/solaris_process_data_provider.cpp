@@ -117,8 +117,13 @@ std::optional<ProcessInfo> SolarisProcessDataProvider::read_process_info(int pid
     info.kernel_time = 0;
 
     // Start time
-    auto start_sec = std::chrono::seconds(psinfo.pr_start.tv_sec);
-    info.start_time = std::chrono::system_clock::time_point(start_sec);
+    // Same packing as SolarisProcessKiller's token; keep sub-second precision (#117)
+    info.start_token = static_cast<uint64_t>(psinfo.pr_start.tv_sec) * 1000000000ULL +
+                       static_cast<uint64_t>(psinfo.pr_start.tv_nsec);
+    const auto since_epoch = std::chrono::seconds(psinfo.pr_start.tv_sec) +
+                             std::chrono::nanoseconds(psinfo.pr_start.tv_nsec);
+    info.start_time = std::chrono::system_clock::time_point(
+        std::chrono::duration_cast<std::chrono::system_clock::duration>(since_epoch));
 
     // Command line from pr_psargs
     info.command_line = psinfo.pr_psargs;

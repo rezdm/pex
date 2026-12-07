@@ -104,9 +104,15 @@ std::optional<ProcessInfo> ProcfsReader::get_process_info(int pid, int64_t total
     auto& sys = SystemInfo::instance();
     uint64_t boot_time = sys.get_boot_time_seconds();
     long ticks = sys.get_clock_ticks_per_second();
+    info.start_token = starttime;  // Same value LinuxProcessKiller::process_start_token() reads
     if (ticks > 0) {
-        uint64_t start_seconds = boot_time + (starttime / ticks);
-        info.start_time = std::chrono::system_clock::from_time_t(static_cast<time_t>(start_seconds));
+        // Keep the clock-tick precision: whole seconds made a parent and the
+        // child it started in the same second indistinguishable (issue #117).
+        const auto ticks_u = static_cast<uint64_t>(ticks);
+        const auto since_boot = std::chrono::seconds(starttime / ticks_u) +
+                                std::chrono::nanoseconds((starttime % ticks_u) * 1'000'000'000ULL / ticks_u);
+        info.start_time = std::chrono::system_clock::from_time_t(static_cast<time_t>(boot_time)) +
+                          std::chrono::duration_cast<std::chrono::system_clock::duration>(since_boot);
     }
 
     if (std::string statm = read_file(proc_path + "/statm"); !statm.empty()) {

@@ -14,6 +14,21 @@
 
 namespace pex {
 
+namespace {
+
+// Start time at full precision plus the identity token, packed exactly as
+// FreeBSDProcessKiller packs it (issues #112, #117).
+void set_start(ProcessInfo& info, const struct timeval& start) {
+    const auto since_epoch = std::chrono::seconds(start.tv_sec) +
+                             std::chrono::microseconds(start.tv_usec);
+    info.start_time = std::chrono::system_clock::time_point(
+        std::chrono::duration_cast<std::chrono::system_clock::duration>(since_epoch));
+    info.start_token = static_cast<uint64_t>(start.tv_sec) * 1000000ULL +
+                       static_cast<uint64_t>(start.tv_usec);
+}
+
+} // namespace
+
 FreeBSDProcessDataProvider::FreeBSDProcessDataProvider() {
     // Cache clock ticks per second for CPU time calculations
     clock_ticks_ = sysconf(_SC_CLK_TCK);
@@ -149,9 +164,7 @@ std::vector<ProcessInfo> FreeBSDProcessDataProvider::get_all_processes(int64_t t
         info.kernel_time = kp[i].ki_rusage.ru_stime.tv_sec * clock_ticks_ +
                            kp[i].ki_rusage.ru_stime.tv_usec * clock_ticks_ / 1000000;
 
-        // Start time
-        auto start_sec = std::chrono::seconds(kp[i].ki_start.tv_sec);
-        info.start_time = std::chrono::system_clock::time_point(start_sec);
+        set_start(info, kp[i].ki_start);
 
         info.executable_path = get_executable_path(info.pid);
 
@@ -231,8 +244,7 @@ std::optional<ProcessInfo> FreeBSDProcessDataProvider::get_process_info(int pid,
     info.kernel_time = kp.ki_rusage.ru_stime.tv_sec * clock_ticks_ +
                        kp.ki_rusage.ru_stime.tv_usec * clock_ticks_ / 1000000;
 
-    auto start_sec = std::chrono::seconds(kp.ki_start.tv_sec);
-    info.start_time = std::chrono::system_clock::time_point(start_sec);
+    set_start(info, kp.ki_start);
 
     return info;
 }

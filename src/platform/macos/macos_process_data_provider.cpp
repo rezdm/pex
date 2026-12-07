@@ -101,6 +101,9 @@ bool MacosProcessDataProvider::fill_from_libproc(int pid, int64_t total_memory, 
                           std::chrono::microseconds(bi.pbi_start_tvusec);
     info.start_time = std::chrono::system_clock::time_point(
         std::chrono::duration_cast<std::chrono::system_clock::duration>(start_us));
+    // Same packing as MacosProcessKiller's token
+    info.start_token = static_cast<uint64_t>(bi.pbi_start_tvsec) * 1000000ULL +
+                       static_cast<uint64_t>(bi.pbi_start_tvusec);
 
     // Task info is absent for zombies and kernel_task; leave those fields zero.
     struct proc_taskinfo ti;
