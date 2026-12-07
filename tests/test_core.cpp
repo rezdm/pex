@@ -239,6 +239,25 @@ void test_pid_reuse_instances(const std::string& tmpdir) {
     CHECK(diff.exited_processes.size() == 1 && diff.exited_processes[0]->name == "old-proc");
 }
 
+#ifdef __linux__
+// Export into files that reject writes (symlinks to /dev/full, which returns
+// ENOSPC): the failure only surfaces when the buffered rows are flushed on
+// close, and must be reported (issue #125).
+void test_csv_export_write_failure(const std::string& tmpdir) {
+    namespace fs = std::filesystem;
+    pex::HistoryStore hs(4);
+    hs.record(make_snapshot(7, "proc", 5.0, 1.0));
+    const std::string base = tmpdir + "/full";
+    std::error_code ec;
+    fs::create_symlink("/dev/full", base + "-system.csv", ec);
+    fs::create_symlink("/dev/full", base + "-processes.csv", ec);
+    if (ec || !fs::exists("/dev/full")) return;  // Can't set up: nothing to check
+    std::string error;
+    CHECK(!hs.export_csv(base, error));
+    CHECK(!error.empty());
+}
+#endif
+
 // Snapshot with an arbitrary set of PIDs (flat tree) for diff tests
 std::shared_ptr<pex::DataSnapshot> make_pid_snapshot(const std::vector<int>& pids) {
     auto snap = std::make_shared<pex::DataSnapshot>();
@@ -822,6 +841,9 @@ int main() {
     test_history_store();
     test_csv_export_formula_injection(tmpdir);
     test_pid_reuse_instances(tmpdir);
+#ifdef __linux__
+    test_csv_export_write_failure(tmpdir);
+#endif
     test_snapshot_diff();
     test_tree_recycled_parent_pids();
     test_tree_equal_time_cycles();

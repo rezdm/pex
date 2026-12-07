@@ -272,7 +272,13 @@ bool HistoryStore::export_csv(const std::string& base_path, std::string& error) 
         }
     }
 
-    if (!sys_file.good() || !proc_file.good()) {
+    // Close before checking: the last buffered block is only written by the
+    // flush in close(), so a failure there (e.g. disk full) went unnoticed
+    // when the streams were checked first and closed by their destructors
+    // (issue #125).
+    sys_file.close();
+    proc_file.close();
+    if (sys_file.fail() || proc_file.fail()) {
         error = "Write failed (disk full?)";
         return false;
     }
