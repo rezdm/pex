@@ -1,4 +1,5 @@
 #include "macos_process_killer.hpp"
+#include "../common/tree_kill.hpp"
 
 #include <sys/types.h>
 #include <libproc.h>
@@ -7,9 +8,7 @@
 
 #include <cerrno>
 #include <chrono>
-#include <set>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 namespace pex {
@@ -27,12 +26,6 @@ bool read_bsdinfo(int pid, proc_bsdinfo& bi) {
 uint64_t pack_start_time(const proc_bsdinfo& bi) {
     return static_cast<uint64_t>(bi.pbi_start_tvsec) * 1000000ULL +
            static_cast<uint64_t>(bi.pbi_start_tvusec);
-}
-
-bool is_same_process(int pid, uint64_t token) {
-    proc_bsdinfo bi;
-    if (!read_bsdinfo(pid, bi)) return false;
-    return pack_start_time(bi) == token;
 }
 
 bool is_zombie(int pid) {
@@ -90,23 +83,17 @@ KillResult MacosProcessKiller::kill_process(int pid, bool force,
     return result;
 }
 
-KillResult MacosProcessKiller::kill_process_tree(int pid, bool force,
-                                                 std::optional<uint64_t> expected_token) {
-    KillResult result;
+KillResult MacosProcessKiller::kill_process_tree(const int pid, const bool force,
+                                                 const std::optional<uint64_t> expected_token,
+                                                 const std::vector<KillTarget>& also_kill) {
     if (pid <= 0) {
-        result.error_message = "Invalid PID";
-        return result;
-    }
-    if (auto refusal = check_kill_token(*this, pid, expected_token)) {
-        return *refusal;
+        return {false, false, "Invalid PID", {}};
     }
 
-    // Snapshot every process's ppid + start time to build the tree and to
-    // PID-reuse-guard each victim before signaling.
-    std::unordered_map<int, int> ppid_of;
-    std::unordered_map<int, uint64_t> start_of;
-    int needed = proc_listpids(PROC_ALL_PIDS, 0, nullptr, 0);
-    if (needed > 0) {
+    // Fresh (pid, ppid, start time) snapshot; the root's identity is checked
+    // against it, so a recycled root PID can't hand us another tree (#81).
+    std::vector<tree_kill::ProcEntry> procs;
+    if (const int needed = proc_listpids(PROC_ALL_PIDS, 0, nullptr, 0); needed > 0) {
         std::vector<pid_t> pids(needed / sizeof(pid_t) + 16);
         const int got = proc_listpids(PROC_ALL_PIDS, 0, pids.data(),
                                       static_cast<int>(pids.size() * sizeof(pid_t)));
@@ -116,70 +103,20 @@ KillResult MacosProcessKiller::kill_process_tree(int pid, bool force,
             if (p <= 0) continue;
             proc_bsdinfo bi;
             if (!read_bsdinfo(p, bi)) continue;
-            ppid_of[p] = static_cast<int>(bi.pbi_ppid);
-            start_of[p] = pack_start_time(bi);
-        }
-    }
-    if (!start_of.contains(pid)) {
-        result.error_message = "Process not found. It may have already terminated.";
-        return result;
-    }
-
-    // Re-validate the root against the caller's token AFTER enumeration: if the
-    // root exited and its PID was reused between the initial check and this
-    // snapshot, the fresh start time won't match and we must not signal the
-    // whole tree of an unrelated process (issue #81).
-    if (expected_token && start_of[pid] != *expected_token) {
-        result.error_message = "Root process changed identity (PID reused since scan); tree kill aborted.";
-        return result;
-    }
-
-    // Collect descendants (children first).
-    std::set<int> tree{pid};
-    bool grew = true;
-    while (grew) {
-        grew = false;
-        for (const auto& [p, pp] : ppid_of) {
-            if (tree.contains(pp) && !tree.contains(p)) {
-                tree.insert(p);
-                grew = true;
-            }
+            procs.push_back({p, static_cast<int>(bi.pbi_ppid), pack_start_time(bi)});
         }
     }
 
-    const int sig = force ? SIGKILL : SIGTERM;
-    bool any_success = false;
-    bool any_denied = false;
-    std::vector<int> victims(tree.begin(), tree.end());
-    for (auto it = victims.rbegin(); it != victims.rend(); ++it) {  // Leaves first
-        if (const auto s = start_of.find(*it); s != start_of.end() && !is_same_process(*it, s->second)) {
-            continue;  // Recycled since the snapshot
-        }
-        if (::kill(*it, sig) == 0) any_success = true;
-        else if (errno == EPERM) any_denied = true;
-    }
-
-    if (any_success) {
-        if (!force && ::kill(pid, 0) == 0 && !is_zombie(pid)) {
-            result.success = true;
-            result.process_still_running = true;
-            result.error_message = "SIGTERM sent. Process tree may still be running. Use Force Kill (SIGKILL) if it doesn't terminate.";
-            return result;
-        }
-        // Root gone. Surface a genuine partial failure (some victims were denied)
-        // instead of reporting a clean success the UI silently dismisses (#81).
-        if (any_denied) {
-            result.error_message = "Tree kill partially failed: some processes could not be signaled (permission denied).";
-            return result;
-        }
-        result.success = true;
-        return result;
-    }
-
-    result.error_message = any_denied
-        ? "Permission denied. You may need root to signal this process."
-        : "Process not found. It may have already terminated.";
-    return result;
+    tree_kill::Ops ops;
+    ops.token_of = [](const int p) -> std::optional<uint64_t> {
+        proc_bsdinfo bi;
+        if (!read_bsdinfo(p, bi)) return std::nullopt;
+        return pack_start_time(bi);
+    };
+    ops.is_zombie = is_zombie;
+    ops.send = [](const int p, const bool f) { return ::kill(p, f ? SIGKILL : SIGTERM) == 0 ? 0 : errno; };
+    ops.permission_denied_message = "Permission denied. You may need root to signal this process.";
+    return tree_kill::run(pid, expected_token, procs, also_kill, force, ops);
 }
 
 } // namespace pex

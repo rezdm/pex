@@ -4,6 +4,7 @@
 #include <ranges>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace pex {
 
@@ -54,8 +55,9 @@ void DataStore::set_refresh_interval(const int ms) {
     {
         std::lock_guard lock(cv_mutex_);
         refresh_interval_ms_ = ms;
+        interval_changed_ = true;
     }
-    cv_.notify_all(); // Wake up thread to adjust timing
+    cv_.notify_all();  // Wake the collector so it recomputes its deadline
 }
 
 int DataStore::get_refresh_interval() const {
@@ -123,12 +125,22 @@ void DataStore::collection_thread_func() {
     // Initial collection
     collect_data();
 
+    auto last_collection = std::chrono::steady_clock::now();
     while (running_) {
         {
+            // Wait until one interval has passed since the last collection.
+            // The deadline is recomputed when the interval changes: the wait
+            // used to wake on the change but resume the old deadline, so
+            // going from 5 s to 0.5 s still took up to 5 s (issue #124).
             std::unique_lock lock(cv_mutex_);
-            cv_.wait_for(lock, std::chrono::milliseconds(refresh_interval_ms_), [this] {
-                return !running_ || force_refresh_.load();
-            });
+            while (running_ && !force_refresh_) {
+                const auto deadline = last_collection + std::chrono::milliseconds(refresh_interval_ms_.load());
+                if (std::chrono::steady_clock::now() >= deadline) break;
+                interval_changed_ = false;
+                cv_.wait_until(lock, deadline, [this] {
+                    return !running_ || force_refresh_.load() || interval_changed_;
+                });
+            }
         }
 
         // Handle force_refresh_ - if paused, retain as pending
@@ -139,6 +151,7 @@ void DataStore::collection_thread_func() {
         if (running_ && !paused_) {
             collect_data();
         }
+        last_collection = std::chrono::steady_clock::now();
     }
 }
 
@@ -173,7 +186,10 @@ void DataStore::collect_data() {
     unsigned int proc_count = system_provider_->get_processor_count();
     for (auto& proc : processes) {
         current_pids.insert(proc.pid);
-        if (auto it = previous_proc_counters_.find(proc.pid); it != previous_proc_counters_.end()) {
+        // Same PID but another process instance (PID reused since the last
+        // tick): its counters are no baseline for this one (issue #118).
+        if (auto it = previous_proc_counters_.find(proc.pid);
+            it != previous_proc_counters_.end() && same_start_token(it->second.start_token, proc.start_token)) {
             const ProcCounters& prev = it->second;
             const bool counters_valid = proc.user_time >= prev.user_time && proc.kernel_time >= prev.kernel_time;
             if (counters_valid && total_cpu_delta > 0) {
@@ -198,7 +214,7 @@ void DataStore::collect_data() {
                 proc.io_write_rate = static_cast<double>(proc.io_write_bytes - prev.io_write_bytes) / elapsed_sec;
             }
         }
-        previous_proc_counters_[proc.pid] = {proc.user_time, proc.kernel_time,
+        previous_proc_counters_[proc.pid] = {proc.start_token, proc.user_time, proc.kernel_time,
                                              proc.io_read_bytes, proc.io_write_bytes};
     }
 
@@ -220,8 +236,10 @@ void DataStore::collect_data() {
             switch (ev.type) {
                 case ProcessEventType::Fork:
                     new_snapshot->fork_events++;
-                    // Born since the last poll and not yet seen in a snapshot
-                    if (!current_pids.contains(ev.pid) &&
+                    // Born since the last poll and not yet seen in a snapshot.
+                    // pid 0 = child unknown (macOS: it exited before the
+                    // event source could identify it), nothing to track.
+                    if (ev.pid > 0 && !current_pids.contains(ev.pid) &&
                         !previous_proc_counters_.contains(ev.pid)) {
                         forked_unseen_pids_.insert(ev.pid);
                     }
@@ -300,7 +318,7 @@ void DataStore::collect_data() {
     attach_children = [&](ProcessNode* parent, std::unordered_map<int, std::unique_ptr<ProcessNode>>& all_nodes) {
         if (const auto it = children_map.find(parent->info.pid); it != children_map.end()) {
             for (int child_pid : it->second) {
-                if (auto child_it = all_nodes.find(child_pid); child_it != all_nodes.end()) {
+                if (auto child_it = all_nodes.find(child_pid); child_it != all_nodes.end() && child_it->second) {
                     auto child = std::move(child_it->second);
                     attach_children(child.get(), all_nodes);
                     parent->children.push_back(std::move(child));
@@ -316,6 +334,48 @@ void DataStore::collect_data() {
             attach_children(root.get(), nodes);
             new_snapshot->process_tree.push_back(std::move(root));
         }
+    }
+
+    // Whatever is still in 'nodes' was reached from no root: a parent cycle
+    // (A -> B -> A) whose links the start-time check above can't call stale
+    // (equal or unknown times), plus everything below it. A non-atomic scan
+    // and PID reuse can produce one. Without this those processes were
+    // counted but missing from the tree and process_map (issue #117).
+    // Break each cycle at its oldest member, which becomes a root; the rest
+    // of the cycle and its subtree hang from it as reported.
+    const auto older = [&](const ProcessInfo& a, const ProcessInfo& b) {
+        const bool a_known = a.start_time != kUnknownStart;
+        const bool b_known = b.start_time != kUnknownStart;
+        if (a_known != b_known) return a_known;
+        if (a.start_time != b.start_time) return a.start_time < b.start_time;
+        return a.pid < b.pid;
+    };
+    for (;;) {
+        const auto left = std::ranges::find_if(nodes, [](const auto& kv) { return kv.second != nullptr; });
+        if (left == nodes.end()) break;
+        // Walk up the parent links: every parent of an unreached process is
+        // unreached too, so the walk ends by revisiting a cycle member.
+        std::vector<int> path;
+        std::unordered_set<int> on_path;
+        int cur = left->first;
+        while (on_path.insert(cur).second) {
+            path.push_back(cur);
+            const auto it = nodes.find(nodes.at(cur)->info.parent_pid);
+            if (it == nodes.end() || !it->second) break;  // Defensive: not a cycle after all
+            cur = it->first;
+        }
+        const auto cycle_start = std::ranges::find(path, cur);
+        int cut = *cycle_start;
+        for (auto it = cycle_start; it != path.end(); ++it) {
+            if (older(nodes.at(*it)->info, nodes.at(cut)->info)) cut = *it;
+        }
+        auto root = std::move(nodes.at(cut));
+        if (auto kids = children_map.find(root->info.parent_pid); kids != children_map.end()) {
+            std::erase(kids->second, cut);
+        }
+        root->info.parent_pid = -1;  // Same convention as a recycled parent
+        attach_children(root.get(), nodes);
+        new_snapshot->process_tree.push_back(std::move(root));
     }
 
     // Sort tree by PID

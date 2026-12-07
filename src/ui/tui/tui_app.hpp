@@ -106,7 +106,8 @@ private:
     void prev_tab();
 
     // Kill functionality
-    void request_kill_process(int pid, const std::string& name, bool is_tree);
+    void request_kill_process(const ProcessInfo& info, bool is_tree);
+    void arm_dialog_guard();
     void execute_kill(bool force);
     static void collect_tree_pids(const ProcessNode* node, std::vector<int>& pids);
 
@@ -165,7 +166,19 @@ private:
     bool terminal_too_small_ = false;
     std::string search_input_;
     std::atomic<bool> running_{false};
-    int dialog_debounce_ = 0;  // Frames to ignore input after showing dialog
+    // Confirmation keys are ignored briefly after Help or Kill opens, so a
+    // repeated or buffered key can't answer the dialog; cancel keys always
+    // work. A deadline, not an event count: input is only processed when a
+    // key arrives, so a count swallowed the next N keys however late they
+    // came (issue #115).
+    static constexpr std::chrono::milliseconds kDialogGuard{250};
+    std::chrono::steady_clock::time_point dialog_guard_until_{};
+    // Set by render_kill_dialog(): true only while the target and the
+    // confirmation key are actually on screen (issue #115).
+    mutable bool kill_dialog_on_screen_ = false;
+    // CPU count the current window layout was computed for (issue #128)
+    size_t layout_cpu_count_ = 0;
+    void relayout_if_cpu_count_changed();
 
     // Scroll positions
     int process_scroll_offset_ = 0;

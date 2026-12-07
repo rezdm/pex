@@ -1,4 +1,5 @@
 #include "imgui_app.hpp"
+#include <string_view>
 #include "imgui.h"
 #include <charconv>
 #include <algorithm>
@@ -6,6 +7,20 @@
 #include <unistd.h>  // geteuid/getpid for the privilege note
 
 namespace pex {
+
+namespace {
+
+// Start of a memory map's address range ("7f12a000-7f12b000",
+// "0x00007ff6a0000000", ...) as a number, for sorting.
+uint64_t map_start_address(const std::string& address) {
+    std::string_view v = address;
+    if (v.starts_with("0x") || v.starts_with("0X")) v.remove_prefix(2);
+    uint64_t value = 0;
+    std::from_chars(v.data(), v.data() + v.size(), value, 16);  // Stops at '-'
+    return value;
+}
+
+} // namespace
 
 void ImGuiApp::render_details_access_note(bool list_empty) {
     // Only nudge when a tab is empty, we are unprivileged, and the target is
@@ -417,7 +432,14 @@ void ImGuiApp::render_memory_tab() {
             std::ranges::sort(dp.memory_maps, [col, asc](const MemoryMapInfo& a, const MemoryMapInfo& b) {
                 int result = 0;
                 switch (col) {
-                    case 0: result = a.address.compare(b.address); break;  // fixed-width hex: lexicographic == numeric
+                    case 0: {
+                        // Numeric: Linux prints addresses in varying widths, so
+                        // text order put e.g. c000000000 after 7f... (#127)
+                        const uint64_t sa = map_start_address(a.address);
+                        const uint64_t sb = map_start_address(b.address);
+                        result = sa < sb ? -1 : sa > sb ? 1 : a.address.compare(b.address);
+                        break;
+                    }
                     // Sort by the numeric byte count, not the formatted string
                     // ("100 KB" would otherwise sort before "2 MB") — issue #88.
                     case 1: result = (a.size_bytes < b.size_bytes) ? -1 : (a.size_bytes > b.size_bytes) ? 1 : 0; break;

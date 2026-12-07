@@ -9,8 +9,9 @@
 namespace pex {
 
 // macOS process data via libproc + KERN_PROCARGS2. CPU times are reported in
-// CLK_TCK ticks (converted from libproc nanoseconds) so DataStore's percentage
-// math matches MacosSystemDataProvider's host_statistics ticks.
+// CLK_TCK ticks (converted from libproc's Mach absolute-time units) so
+// DataStore's percentage math matches MacosSystemDataProvider's
+// host_statistics ticks.
 class MacosProcessDataProvider : public IProcessDataProvider {
 public:
     MacosProcessDataProvider();
@@ -32,6 +33,7 @@ private:
     bool fill_from_libproc(int pid, int64_t total_memory, ProcessInfo& info);
     std::string get_username(uint32_t uid);
     [[nodiscard]] uint64_t ns_to_ticks(uint64_t ns) const;
+    [[nodiscard]] uint64_t mach_to_ns(uint64_t mach_time) const;
 
     // Parse KERN_PROCARGS2 for one pid. `buf` is a caller-owned scratch buffer
     // (sized >= argmax_) reused across a scan to avoid per-process
@@ -53,6 +55,9 @@ private:
 
     long clock_ticks_ = 100;
     uint64_t ns_per_tick_ = 10000000ULL;  // 1e9 / clock_ticks_
+    // mach_timebase_info(): ns = mach units * numer / denom
+    uint64_t timebase_numer_ = 1;
+    uint64_t timebase_denom_ = 1;
     size_t argmax_ = 256 * 1024;
 };
 

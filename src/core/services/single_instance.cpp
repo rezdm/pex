@@ -193,13 +193,14 @@ void SingleInstance::listen_thread() const {
         if (n > 0) {
             buffer[n] = '\0';
             if (strncmp(buffer, "RAISE", 5) == 0) {
-                std::function<void()> cb;
-                {
-                    std::lock_guard lock(callback_mutex_);
-                    cb = raise_callback_;
-                }
-                if (cb) {
-                    cb();
+                // Call under the lock: set_raise_callback({}) during shutdown
+                // then waits for a call in progress instead of returning while
+                // a copy still runs against the soon-destroyed GUI (#126).
+                // The callback only flags a focus request and posts an event,
+                // and never calls back into SingleInstance.
+                std::lock_guard lock(callback_mutex_);
+                if (raise_callback_) {
+                    raise_callback_();
                 }
             }
         }

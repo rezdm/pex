@@ -13,6 +13,7 @@ HistoryStore::HistoryStore(const size_t max_samples)
 void HistoryStore::record(const DataSnapshot& snapshot) {
     HistorySample sample;
     sample.wall_time = std::chrono::system_clock::now();
+    sample.snapshot_time = snapshot.timestamp;
     sample.cpu_usage = static_cast<float>(snapshot.cpu_usage);
     sample.memory_used = snapshot.memory_used;
     sample.memory_total = snapshot.memory_total;
@@ -31,6 +32,7 @@ void HistoryStore::record(const DataSnapshot& snapshot) {
         const ProcessInfo& info = node->info;
         ProcessSample ps;
         ps.pid = pid;
+        ps.start_token = info.start_token;
         ps.cpu_user_percent = static_cast<float>(info.cpu_user_percent);
         ps.cpu_kernel_percent = static_cast<float>(info.cpu_kernel_percent);
         ps.memory_percent = static_cast<float>(info.memory_percent);
@@ -39,7 +41,7 @@ void HistoryStore::record(const DataSnapshot& snapshot) {
         ps.io_write_rate = static_cast<float>(info.io_write_rate);
         sample.processes.push_back(ps);
 
-        process_names_[pid] = info.name;
+        process_names_[{pid, info.start_token}] = info.name;
     }
 
     samples_.push_back(std::move(sample));
@@ -50,11 +52,12 @@ void HistoryStore::record(const DataSnapshot& snapshot) {
     // Bound the name map: drop names for PIDs no longer present in any
     // retained sample (cheap approximation: prune when it grows large).
     if (process_names_.size() > 4 * samples_.back().processes.size() + 1024) {
-        std::unordered_map<int, std::string> kept;
+        std::unordered_map<ProcessInstance, std::string, ProcessInstanceHash> kept;
         for (const auto& s : samples_) {
             for (const auto& ps : s.processes) {
-                if (auto it = process_names_.find(ps.pid); it != process_names_.end()) {
-                    kept[ps.pid] = it->second;
+                const ProcessInstance key{ps.pid, ps.start_token};
+                if (auto it = process_names_.find(key); it != process_names_.end()) {
+                    kept[key] = it->second;
                 }
             }
         }
@@ -78,7 +81,7 @@ size_t HistoryStore::count_since(const std::chrono::system_clock::time_point old
     return n;
 }
 
-ProcessHistorySeries HistoryStore::get_series(const std::vector<int>& pids,
+ProcessHistorySeries HistoryStore::get_series(const std::vector<ProcessInstance>& processes,
                                               const size_t max_points) const {
     ProcessHistorySeries series;
 
@@ -97,15 +100,17 @@ ProcessHistorySeries HistoryStore::get_series(const std::vector<int>& pids,
     for (auto& v : series.per_cpu_user) v.reserve(count);
     for (auto& v : series.per_cpu_kernel) v.reserve(count);
 
-    // O(1) membership instead of a linear scan of `pids` per process per sample.
-    const std::unordered_set<int> pid_set(pids.begin(), pids.end());
+    // O(1) lookup instead of a linear scan per process per sample.
+    std::unordered_map<int, uint64_t> wanted;
+    for (const ProcessInstance& p : processes) wanted[p.pid] = p.start_token;
 
     for (size_t i = first; i < samples_.size(); i++) {
         const HistorySample& s = samples_[i];
 
         float user = 0.0f, kernel = 0.0f, mem = 0.0f;
         for (const ProcessSample& ps : s.processes) {
-            if (pid_set.contains(ps.pid)) {
+            if (const auto w = wanted.find(ps.pid);
+                w != wanted.end() && same_start_token(w->second, ps.start_token)) {
                 user += ps.cpu_user_percent;
                 kernel += ps.cpu_kernel_percent;
                 mem += ps.memory_percent;
@@ -119,6 +124,7 @@ ProcessHistorySeries HistoryStore::get_series(const std::vector<int>& pids,
             series.per_cpu_user[c].push_back(c < s.per_cpu_user.size() ? s.per_cpu_user[c] : 0.0f);
             series.per_cpu_kernel[c].push_back(c < s.per_cpu_system.size() ? s.per_cpu_system[c] : 0.0f);
         }
+        series.last_snapshot_time = s.snapshot_time;
     }
 
     return series;
@@ -131,12 +137,13 @@ std::vector<ProcessAggregate> HistoryStore::aggregate(const size_t max_samples) 
     if (count == 0) return {};
     const size_t first = samples_.size() - count;
 
-    std::unordered_map<int, ProcessAggregate> by_pid;
+    std::unordered_map<ProcessInstance, ProcessAggregate, ProcessInstanceHash> by_instance;
 
     for (size_t i = first; i < samples_.size(); i++) {
         for (const ProcessSample& ps : samples_[i].processes) {
-            ProcessAggregate& agg = by_pid[ps.pid];
+            ProcessAggregate& agg = by_instance[{ps.pid, ps.start_token}];
             agg.pid = ps.pid;
+            agg.start_token = ps.start_token;
             agg.present_ticks++;
 
             const float cpu = ps.cpu_user_percent + ps.cpu_kernel_percent;
@@ -152,14 +159,14 @@ std::vector<ProcessAggregate> HistoryStore::aggregate(const size_t max_samples) 
     }
 
     std::vector<ProcessAggregate> result;
-    result.reserve(by_pid.size());
+    result.reserve(by_instance.size());
     const auto window = static_cast<float>(count);
-    for (auto& [pid, agg] : by_pid) {
+    for (auto& [key, agg] : by_instance) {
         agg.avg_cpu /= window;
         agg.avg_mem /= window;
         agg.avg_io_read /= window;
         agg.avg_io_write /= window;
-        if (const auto it = process_names_.find(pid); it != process_names_.end()) {
+        if (const auto it = process_names_.find(key); it != process_names_.end()) {
             agg.name = it->second;
         }
         result.push_back(std::move(agg));
@@ -167,7 +174,7 @@ std::vector<ProcessAggregate> HistoryStore::aggregate(const size_t max_samples) 
     return result;
 }
 
-std::vector<float> HistoryStore::get_metric_series(const int pid, const HistoryMetric metric,
+std::vector<float> HistoryStore::get_metric_series(const ProcessInstance process, const HistoryMetric metric,
                                                    const size_t max_points) const {
     std::lock_guard lock(mutex_);
 
@@ -180,7 +187,7 @@ std::vector<float> HistoryStore::get_metric_series(const int pid, const HistoryM
     for (size_t i = first; i < samples_.size(); i++) {
         float value = 0.0f;
         for (const ProcessSample& ps : samples_[i].processes) {
-            if (ps.pid != pid) continue;
+            if (ps.pid != process.pid || !same_start_token(ps.start_token, process.start_token)) continue;
             switch (metric) {
                 case HistoryMetric::Cpu:     value = ps.cpu_user_percent + ps.cpu_kernel_percent; break;
                 case HistoryMetric::Memory:  value = ps.memory_percent; break;
@@ -227,7 +234,7 @@ bool HistoryStore::export_csv(const std::string& base_path, std::string& error) 
     // holding it, so a slow export doesn't block the collector's next record()
     // (issue #86).
     std::deque<HistorySample> samples;
-    std::unordered_map<int, std::string> names;
+    std::unordered_map<ProcessInstance, std::string, ProcessInstanceHash> names;
     {
         std::lock_guard lock(mutex_);
         samples = samples_;
@@ -242,7 +249,7 @@ bool HistoryStore::export_csv(const std::string& base_path, std::string& error) 
 
         for (const ProcessSample& ps : s.processes) {
             std::string name;
-            if (const auto it = names.find(ps.pid); it != names.end()) {
+            if (const auto it = names.find({ps.pid, ps.start_token}); it != names.end()) {
                 name = it->second;
             }
             // CSV-quote the name (it may contain commas/quotes). Process
@@ -267,7 +274,13 @@ bool HistoryStore::export_csv(const std::string& base_path, std::string& error) 
         }
     }
 
-    if (!sys_file.good() || !proc_file.good()) {
+    // Close before checking: the last buffered block is only written by the
+    // flush in close(), so a failure there (e.g. disk full) went unnoticed
+    // when the streams were checked first and closed by their destructors
+    // (issue #125).
+    sys_file.close();
+    proc_file.close();
+    if (sys_file.fail() || proc_file.fail()) {
         error = "Write failed (disk full?)";
         return false;
     }

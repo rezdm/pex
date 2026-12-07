@@ -240,6 +240,11 @@ may inspect:
 * The "Churn" line is fed by a `kqueue`/`EVFILT_PROC` watch. Without root it
   can only attach to processes you already own, so foreign short-lived
   processes are missed; the feed is best-effort and pex still polls.
+  Unlike the BSDs, macOS can't follow children automatically (`NOTE_TRACK` is
+  unsupported), so pex attaches to new processes by rescanning the process
+  list right after each fork and at least once a second. A process that
+  starts and exits between two rescans is still counted as a fork of its
+  parent, but its exec and exit are not seen.
 
 ### TUI
 

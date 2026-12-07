@@ -35,6 +35,17 @@ uint64_t filetime_to_u64(const FILETIME& ft) {
 // FILETIME epoch (1601-01-01) to Unix epoch (1970-01-01) in seconds
 constexpr uint64_t kFiletimeEpochDelta = 11644473600ULL;
 
+// Creation FILETIME (100 ns since 1601) to a time point, keeping the full
+// precision: truncating to seconds made a parent and the child it started in
+// the same second indistinguishable (issue #117).
+std::chrono::system_clock::time_point filetime_to_time_point(const uint64_t ft) {
+    using hundred_ns = std::chrono::duration<int64_t, std::ratio<1, 10'000'000>>;
+    const auto since_unix_epoch =
+        hundred_ns(static_cast<int64_t>(ft)) - std::chrono::seconds(kFiletimeEpochDelta);
+    return std::chrono::system_clock::time_point(
+        std::chrono::duration_cast<std::chrono::system_clock::duration>(since_unix_epoch));
+}
+
 std::string narrow(const wchar_t* wide) {
     if (!wide || !*wide) return {};
     const int len = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
@@ -338,8 +349,8 @@ void WindowsProcessDataProvider::fill_process_details(ProcessInfo& info, void* p
         info.kernel_time = filetime_to_u64(kernel); // with GetSystemTimes
         const uint64_t created = filetime_to_u64(create);
         if (created > 0) {
-            info.start_time = std::chrono::system_clock::from_time_t(
-                static_cast<time_t>(created / 10'000'000ULL - kFiletimeEpochDelta));
+            info.start_time = filetime_to_time_point(created);
+            info.start_token = created;  // Same value WindowsProcessKiller compares
         }
     }
 
@@ -444,8 +455,8 @@ std::vector<ProcessInfo> WindowsProcessDataProvider::get_all_processes(int64_t t
                                   static_cast<double>(total_memory) * 100.0;
         }
         if (const auto ct = static_cast<uint64_t>(p->CreateTime.QuadPart); ct > 0) {
-            info.start_time = std::chrono::system_clock::from_time_t(
-                static_cast<time_t>(ct / 10'000'000ULL - kFiletimeEpochDelta));
+            info.start_time = filetime_to_time_point(ct);
+            info.start_token = ct;  // Same value WindowsProcessKiller compares
         }
 
         // Immutable strings (user, exe path, command line): fetch once per

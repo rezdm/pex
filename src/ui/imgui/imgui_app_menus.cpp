@@ -15,7 +15,9 @@ void ImGuiApp::render_menu_bar() {
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Exit", "Alt+F4")) {
-                glfwSetWindowShouldClose(glfwGetCurrentContext(), GLFW_TRUE);
+                // The app's own window: with Metal (GLFW_NO_API) there is no
+                // current context and glfwGetCurrentContext() is NULL (#120)
+                glfwSetWindowShouldClose(window_, GLFW_TRUE);
             }
             ImGui::EndMenu();
         }
@@ -62,12 +64,12 @@ void ImGuiApp::render_menu_bar() {
 
             if (ImGui::MenuItem("Kill Process...", "Delete", false, selected != nullptr)) {
                 if (selected) {
-                    request_kill_process(selected->info.pid, selected->info.name, false);
+                    request_kill_process(selected->info, false);
                 }
             }
-            if (ImGui::MenuItem("Kill Tree...", nullptr, false, selected != nullptr)) {
+            if (ImGui::MenuItem("Kill Tree...", "Shift+Delete", false, selected != nullptr)) {
                 if (selected) {
-                    request_kill_process(selected->info.pid, selected->info.name, true);
+                    request_kill_process(selected->info, true);
                 }
             }
             ImGui::EndMenu();
@@ -138,12 +140,12 @@ void ImGuiApp::render_toolbar() {
     }
 
     if (ImGui::Button("Kill") && selected) {
-        request_kill_process(selected->info.pid, selected->info.name, false);
+        request_kill_process(selected->info, false);
     }
     ImGui::SameLine();
 
     if (ImGui::Button("Kill Tree") && selected) {
-        request_kill_process(selected->info.pid, selected->info.name, true);
+        request_kill_process(selected->info, true);
     }
 }
 

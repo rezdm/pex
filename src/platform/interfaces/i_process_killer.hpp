@@ -3,13 +3,26 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace pex {
+
+// One process instance: a PID plus the start token that was current when the
+// PID was observed (see IProcessKiller::process_start_token()).
+struct KillTarget {
+    int pid = 0;
+    uint64_t token = 0;
+};
 
 struct KillResult {
     bool success = false;
     bool process_still_running = false;
     std::string error_message;
+    // Tree kills: processes that were signalled but were still running when
+    // the killer stopped waiting. Pass them back as 'also_kill' to escalate:
+    // once their parent exits they are reparented, so a fresh walk of the
+    // root's tree no longer finds them (issue #116).
+    std::vector<KillTarget> survivors;
 };
 
 class IProcessKiller {
@@ -28,8 +41,17 @@ public:
     // kill is aborted with an explanatory error.
     virtual KillResult kill_process(int pid, bool force,
                                     std::optional<uint64_t> expected_token = std::nullopt) = 0;
+    // also_kill: survivors of an earlier attempt on this tree (KillResult::
+    // survivors); each is signalled too if it is still the same instance,
+    // even when the root itself is already gone.
     virtual KillResult kill_process_tree(int pid, bool force,
-                                         std::optional<uint64_t> expected_token = std::nullopt) = 0;
+                                         std::optional<uint64_t> expected_token = std::nullopt,
+                                         const std::vector<KillTarget>& also_kill = {}) = 0;
+
+    // False when a non-forced kill is not a request the process can handle
+    // (Windows: TerminateProcess ends it at once, there is no SIGTERM stage).
+    // UIs use it to label the action honestly (issue #114).
+    [[nodiscard]] virtual bool supports_graceful_kill() const { return true; }
 };
 
 // Shared PID-recycle guard for every killer implementation: returns a failure
@@ -48,7 +70,7 @@ public:
     }
     if (*current != *token) {
         result.error_message =
-            "PID was reused by a different process since the dialog opened. Kill aborted.";
+            "PID was reused by a different process since it was displayed. Kill aborted.";
         return result;
     }
     return std::nullopt;

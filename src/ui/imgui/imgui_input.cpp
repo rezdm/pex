@@ -25,9 +25,10 @@ bool matches_search_term(const ProcessInfo& info, const std::string& search_lowe
 
 void ImGuiApp::collect_visible_items(ProcessNode* node, std::vector<ProcessNode*>& items,
                                      const bool show_kernel_threads) {
-    if (!show_kernel_threads && node->info.is_kernel_thread) return;
-    items.push_back(node);
-    if (node->is_expanded) {
+    // A hidden kernel thread hides only itself, not user processes below it (#119)
+    const bool hidden = !show_kernel_threads && node->info.is_kernel_thread;
+    if (!hidden) items.push_back(node);
+    if (hidden || node->is_expanded) {
         for (auto& child : node->children) {
             collect_visible_items(child.get(), items, show_kernel_threads);
         }
@@ -107,6 +108,24 @@ void ImGuiApp::handle_keyboard_navigation() {
     }
 
     if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) return;
+
+    // Shortcuts shown in the menus (issue #127). Not while a text field has
+    // the keyboard (typing 't' or Delete in the search box) or a dialog is up.
+    const ImGuiIO& io = ImGui::GetIO();
+    if (!io.WantTextInput && !view_model_.kill_dialog.is_visible &&
+        !io.KeyCtrl && !io.KeyAlt && !io.KeySuper) {
+        if (ImGui::IsKeyPressed(ImGuiKey_T, false) && !io.KeyShift) {
+            pl.is_tree_view = !pl.is_tree_view;
+            return;
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_Delete, false) && current_data_) {
+            if (const auto it = current_data_->process_map.find(pl.selected_pid);
+                it != current_data_->process_map.end()) {
+                request_kill_process(it->second->info, io.KeyShift);  // Shift: whole tree
+            }
+            return;
+        }
+    }
 
     const auto visible_items = get_visible_items();
     if (visible_items.empty()) return;

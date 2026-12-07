@@ -146,6 +146,7 @@ private:
     std::atomic<bool> force_refresh_{false};  // For refresh_now() to wake thread
     std::atomic<bool> refresh_pending_{false};  // Queue refresh while paused
     std::atomic<int> refresh_interval_ms_{1000};
+    bool interval_changed_ = false;  // Guarded by cv_mutex_; set by set_refresh_interval()
     std::condition_variable cv_;
     std::mutex cv_mutex_;
 
@@ -163,6 +164,7 @@ private:
 
     // Per-process cumulative counters from the previous tick
     struct ProcCounters {
+        uint64_t start_token = 0;  // Instance the counters belong to (#118)
         uint64_t user_time = 0;
         uint64_t kernel_time = 0;
         uint64_t io_read_bytes = 0;

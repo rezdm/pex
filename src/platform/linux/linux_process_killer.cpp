@@ -1,4 +1,5 @@
 #include "linux_process_killer.hpp"
+#include "../common/tree_kill.hpp"
 #include <format>
 #include <chrono>
 #include <csignal>
@@ -6,9 +7,6 @@
 #include <cstring>
 #include <fstream>
 #include <filesystem>
-#include <functional>
-#include <map>
-#include <set>
 #include <thread>
 #include <charconv>
 #include <sstream>
@@ -49,72 +47,6 @@ bool LinuxProcessKiller::read_proc_meta(const int pid, ProcMeta& out) {
     out.ppid = ppid;
     out.starttime = starttime;
     return true;
-}
-
-int LinuxProcessKiller::get_ppid(int pid) {
-    ProcMeta meta;
-    if (!read_proc_meta(pid, meta)) return -1;
-    return meta.ppid;
-}
-
-bool LinuxProcessKiller::is_same_process(const int pid, const uint64_t starttime) {
-    ProcMeta meta;
-    if (!read_proc_meta(pid, meta)) return false;
-    return meta.starttime == starttime;
-}
-
-void LinuxProcessKiller::collect_descendants_from_proc(const int root_pid,
-                                                       std::vector<int>& result,
-                                                       std::map<int, std::vector<int>>& children_map,
-                                                       std::map<int, uint64_t>& start_times) {
-    // Build parent -> children map by scanning /proc
-    try {
-        for (const auto& entry : fs::directory_iterator("/proc")) {
-            try {
-                if (!entry.is_directory()) continue;
-
-                const auto& name = entry.path().filename().string();
-                int pid = 0;
-                auto [ptr, ec] = std::from_chars(name.data(), name.data() + name.size(), pid);
-                if (ec != std::errc{} || ptr != name.data() + name.size()) continue;
-
-                ProcMeta meta;
-                if (!read_proc_meta(pid, meta)) continue;
-
-                start_times[pid] = meta.starttime;
-                if (meta.ppid > 0) {
-                    children_map[meta.ppid].push_back(pid);
-                }
-            } catch (const std::exception&) {
-                // Process disappeared, skip it
-                continue;
-            }
-        }
-    } catch (const std::exception&) {
-        // Directory iteration failed
-        return;
-    }
-
-    // DFS to collect all descendants of root_pid. The parent map comes from a
-    // non-atomic /proc scan: a PID recycled mid-scan can close a parent cycle
-    // (A's parent B, B's parent A), so track visited PIDs or this never ends.
-    std::vector<int> stack;
-    std::set<int> visited;
-    stack.push_back(root_pid);
-
-    while (!stack.empty()) {
-        int pid = stack.back();
-        stack.pop_back();
-        if (!visited.insert(pid).second) continue;
-
-        result.push_back(pid);
-
-        if (auto it = children_map.find(pid); it != children_map.end()) {
-            for (int child : it->second) {
-                stack.push_back(child);
-            }
-        }
-    }
 }
 
 std::string LinuxProcessKiller::get_kill_error_message(int err) {
@@ -192,146 +124,41 @@ KillResult LinuxProcessKiller::kill_process(int pid, bool force,
     return result;
 }
 
-KillResult LinuxProcessKiller::kill_process_tree(int pid, bool force,
-                                                 std::optional<uint64_t> expected_token) {
-    KillResult result;
-
+KillResult LinuxProcessKiller::kill_process_tree(const int pid, const bool force,
+                                                 const std::optional<uint64_t> expected_token,
+                                                 const std::vector<KillTarget>& also_kill) {
     if (pid <= 0) {
-        result.success = false;
-        result.error_message = "Invalid PID";
-        return result;
+        return {false, false, "Invalid PID", {}};
     }
 
-    // The tree is rebuilt from *current* /proc state, so a recycled root PID
-    // would otherwise target an unrelated process's whole tree.
-    if (auto refusal = check_kill_token(*this, pid, expected_token)) {
-        return *refusal;
-    }
-
-    // Build fresh parent -> children map and capture start times from /proc
-    std::map<int, std::vector<int>> children_map;
-    std::map<int, uint64_t> start_times;
-
-    // First pass: collect all descendants
-    std::vector<int> descendants;
-    collect_descendants_from_proc(pid, descendants, children_map, start_times);
-    if (descendants.empty() || !start_times.contains(pid)) {
-        result.success = false;
-        result.error_message = "Process not found. It may have already terminated.";
-        return result;
-    }
-
-    // Re-validate the root against the caller's token AFTER enumeration: if the
-    // root exited and its PID was reused in the window between the initial
-    // check and this scan, the fresh start time won't match and we must not
-    // signal the whole tree of an unrelated process (issue #81).
-    if (expected_token && start_times[pid] != *expected_token) {
-        result.success = false;
-        result.error_message = "Root process changed identity (PID reused since scan); tree kill aborted.";
-        return result;
-    }
-
-    // Post-order traversal to get kill order (children before parents)
-    std::vector<int> kill_order;
-    std::set<int> visited;
-
-    std::function<void(int)> postorder = [&](int p) {
-        if (visited.contains(p)) return;
-        visited.insert(p);
-
-        if (const auto it = children_map.find(p); it != children_map.end()) {
-            for (const int child : it->second) {
-                postorder(child);
+    // Fresh (pid, ppid, start time) scan of /proc. The root's identity is
+    // checked against this scan, not against an earlier lookup, so a root PID
+    // recycled in between can't hand us an unrelated process's tree (#81).
+    std::vector<tree_kill::ProcEntry> procs;
+    try {
+        for (const auto& entry : fs::directory_iterator("/proc")) {
+            const auto& name = entry.path().filename().string();
+            int p = 0;
+            auto [ptr, ec] = std::from_chars(name.data(), name.data() + name.size(), p);
+            if (ec != std::errc{} || ptr != name.data() + name.size()) continue;
+            if (ProcMeta meta; read_proc_meta(p, meta)) {
+                procs.push_back({p, meta.ppid, meta.starttime});
             }
         }
-        kill_order.push_back(p);
+    } catch (const std::exception&) {
+        // Iteration failed part-way: work with what was read
+    }
+
+    tree_kill::Ops ops;
+    ops.token_of = [](const int p) -> std::optional<uint64_t> {
+        ProcMeta meta;
+        if (!read_proc_meta(p, meta)) return std::nullopt;
+        return meta.starttime;
     };
-
-    postorder(pid);
-
-    // Kill in post-order (leaves first, root last)
-    const int signal = force ? SIGKILL : SIGTERM;
-    int skipped = 0;
-    int failed = 0;
-    bool root_signaled = false;
-    for (const int p : kill_order) {
-        auto it = start_times.find(p);
-        if (it == start_times.end()) {
-            skipped++;
-            continue;
-        }
-        if (!is_same_process(p, it->second)) {
-            skipped++;
-            continue;
-        }
-        if (kill(p, signal) == -1) {
-            if (errno != ESRCH) failed++;
-        } else if (p == pid) {
-            root_signaled = true;
-        }
-    }
-
-    // Check if root process was killed successfully. kill() only queues the
-    // signal: right after it returns the root is usually still alive, even
-    // under SIGKILL, so checking at once made every successful force tree kill
-    // report failure. Poll briefly for it to exit (or turn zombie) first:
-    // SIGTERM gets the same 100 ms as kill_process(), SIGKILL up to 500 ms
-    // (only uninterruptible sleep delays it; the usual case is a few ms).
-    bool root_same = false;
-    if (auto it = start_times.find(pid); it != start_times.end()) {
-        root_same = is_same_process(pid, it->second);
-        const auto deadline = std::chrono::steady_clock::now() +
-                              std::chrono::milliseconds(force ? 500 : 100);
-        while (root_signaled && root_same && !is_zombie(pid) &&
-               std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            root_same = is_same_process(pid, it->second);
-        }
-    }
-
-    if (root_same) {
-        const int check = kill(pid, 0);
-        if (check == -1 && errno == EPERM) {
-            result.success = false;
-            result.process_still_running = true;
-            result.error_message = get_kill_error_message(errno);
-            return result;
-        }
-        if (check == 0 && !is_zombie(pid)) {
-            // Process still exists - if we used SIGTERM, offer force kill
-            if (!force) {
-                result.success = true;
-                result.process_still_running = true;
-                result.error_message = "SIGTERM sent. Process may still be running. Use Force Kill (SIGKILL) if it doesn't terminate.";
-                return result;
-            }
-            result.success = false;
-            result.process_still_running = true;
-            result.error_message = "Process tree kill failed - some processes may still be running";
-            return result;
-        }
-    }
-
-    // Root is gone. A "skipped" count is not a failure — those changed identity
-    // since the scan and were correctly left alone. A "failed" count (a signal
-    // that returned an error other than ESRCH) IS a partial failure and must be
-    // surfaced as success=false, not left as a note on a success the UI can
-    // silently dismiss (issue #81).
-    if (failed > 0) {
-        result.success = false;
-        result.process_still_running = false;
-        result.error_message = std::format(
-            "Tree kill partially failed: {} process(es) could not be signaled.", failed);
-        return result;
-    }
-
-    result.success = true;
-    result.process_still_running = false;
-    if (skipped > 0) {
-        result.error_message = std::format(
-            "Tree kill completed; {} process(es) skipped (PID reused since scan).", skipped);
-    }
-    return result;
+    ops.is_zombie = is_zombie;
+    ops.send = [](const int p, const bool f) { return kill(p, f ? SIGKILL : SIGTERM) == 0 ? 0 : errno; };
+    ops.permission_denied_message = get_kill_error_message(EPERM);
+    return tree_kill::run(pid, expected_token, procs, also_kill, force, ops);
 }
 
 } // namespace pex

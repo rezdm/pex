@@ -2,86 +2,154 @@
 #include "tui_colors.hpp"
 #include <algorithm>
 #include <sstream>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace pex {
 
+namespace {
+
+// Greedy word wrap; words longer than the width are cut.
+std::vector<std::string> wrap_text(const std::string& text, const size_t width) {
+    std::vector<std::string> lines;
+    if (width == 0) return lines;
+    std::istringstream words(text);
+    std::string word;
+    std::string line;
+    while (words >> word) {
+        while (word.size() > width) {
+            if (!line.empty()) {
+                lines.push_back(line);
+                line.clear();
+            }
+            lines.push_back(word.substr(0, width));
+            word.erase(0, width);
+        }
+        if (line.empty()) {
+            line = word;
+        } else if (line.size() + 1 + word.size() <= width) {
+            line += ' ';
+            line += word;
+        } else {
+            lines.push_back(line);
+            line = word;
+        }
+    }
+    if (!line.empty()) lines.push_back(line);
+    return lines;
+}
+
+// One-line notice at the top of the screen (in its own window: refreshing
+// stdscr here would paint its blank background over the other panels).
+void show_notice(const std::string& text, const int max_x) {
+    if (max_x <= 0) return;
+    WINDOW* w = newwin(1, max_x, 0, 0);
+    if (!w) return;
+    wbkgd(w, COLOR_PAIR(COLOR_PAIR_ERROR) | A_BOLD);
+    mvwaddnstr(w, 0, 0, text.c_str(), max_x);
+    wnoutrefresh(w);
+    delwin(w);
+}
+
+} // namespace
+
 void TuiApp::render_kill_dialog() const {
     const auto& kd = view_model_.kill_dialog;
+    kill_dialog_on_screen_ = false;
     if (!kd.is_visible) return;
 
     int max_y, max_x;
     getmaxyx(stdscr, max_y, max_x);
 
-    // Dialog dimensions
-    const int dialog_width = 50;
-    int dialog_height = kd.show_force_option ? 10 : 8;
-    if (!kd.error_message.empty()) dialog_height += 2;
+    // Fit the terminal (issue #115): the process view works down to 40
+    // columns, so a fixed 50-column window silently failed to appear while
+    // 'y' still confirmed the kill.
+    const int dialog_width = std::min(64, max_x - 2);
+    const int inner = dialog_width - 4;
+
+    const std::string pid_part = " (PID " + std::to_string(kd.target_pid) + ")";
+    const std::string confirm_label = !kd.graceful_available ? " [Y] Terminate now "
+                                    : kd.show_force_option ? " [Y] Force Kill (SIGKILL) "
+                                                           : " [Y] Kill (SIGTERM) ";
+    const std::string cancel_label = " [N] Cancel ";
+
+    // Too narrow to show the PID or the action: draw nothing and accept no
+    // confirmation (handle_kill_dialog_input checks kill_dialog_on_screen_).
+    const int min_inner = static_cast<int>(std::max(pid_part.size() + 4, confirm_label.size()));
+    if (inner < min_inner) {
+        show_notice("Terminal too narrow to confirm a kill - Esc cancels", max_x);
+        return;
+    }
+
+    // Name truncated so the PID always fits
+    std::string target = kd.target_name;
+    if (const size_t room = static_cast<size_t>(inner - 2) - pid_part.size(); target.size() > room) {
+        target = target.substr(0, room > 3 ? room - 3 : 0) + "...";
+    }
+    target += pid_part;
+
+    std::vector<std::pair<std::string, bool>> body;  // (text, is_error)
+    body.emplace_back(kd.is_tree_kill ? "Kill process tree starting at:" : "Kill process:", false);
+    body.emplace_back("  " + target, false);
+    if (!kd.graceful_available) {
+        for (auto& l : wrap_text("The process is ended immediately and cannot save its work.", inner)) {
+            body.emplace_back(std::move(l), false);
+        }
+    }
+    if (!kd.error_message.empty()) {
+        body.emplace_back("", false);
+        for (auto& l : wrap_text(kd.error_message, inner)) body.emplace_back(std::move(l), true);
+    }
+    if (kd.show_force_option) {
+        body.emplace_back("", false);
+        body.emplace_back("Force kill?", false);
+    }
+
+    const bool buttons_one_row = static_cast<int>(confirm_label.size() + 2 + cancel_label.size()) <= inner;
+    const int button_rows = buttons_one_row ? 1 : 2;
+    const int dialog_height = 1 + 1 + static_cast<int>(body.size()) + 1 + button_rows + 1;
+    if (dialog_height > max_y) {
+        show_notice("Terminal too short to confirm a kill - Esc cancels", max_x);
+        return;
+    }
 
     const int dialog_x = (max_x - dialog_width) / 2;
     const int dialog_y = (max_y - dialog_height) / 2;
-
-    // Create temporary window for dialog
     WINDOW* dialog_win = newwin(dialog_height, dialog_width, dialog_y, dialog_x);
     if (!dialog_win) return;
 
-    // Draw dialog background and border
     wbkgd(dialog_win, COLOR_PAIR(COLOR_PAIR_DIALOG));
     box(dialog_win, 0, 0);
 
-    // Title
     const std::string title = kd.is_tree_kill ? " Kill Process Tree " : " Kill Process ";
     wattron(dialog_win, A_BOLD);
-    mvwprintw(dialog_win, 0, (dialog_width - title.length()) / 2, "%s", title.c_str());
+    mvwprintw(dialog_win, 0, std::max(1, (dialog_width - static_cast<int>(title.size())) / 2), "%s",
+              title.substr(0, static_cast<size_t>(dialog_width - 2)).c_str());
     wattroff(dialog_win, A_BOLD);
 
-    // Process info
-    std::ostringstream msg;
-    if (kd.is_tree_kill) {
-        msg << "Kill process tree starting at:";
+    int row = 2;
+    for (size_t i = 0; i < body.size(); ++i) {
+        const auto& [text, is_error] = body[i];
+        const attr_t attr = is_error ? (COLOR_PAIR(COLOR_PAIR_ERROR) | A_BOLD) : (i == 1 ? A_BOLD : A_NORMAL);
+        if (attr != A_NORMAL) wattron(dialog_win, attr);
+        mvwprintw(dialog_win, row++, 2, "%s", text.c_str());
+        if (attr != A_NORMAL) wattroff(dialog_win, attr);
+    }
+    row++;
+
+    wattron(dialog_win, COLOR_PAIR(COLOR_PAIR_DIALOG_BUTTON));
+    mvwprintw(dialog_win, row, 2, "%s", confirm_label.c_str());
+    wattroff(dialog_win, COLOR_PAIR(COLOR_PAIR_DIALOG_BUTTON));
+    if (buttons_one_row) {
+        mvwprintw(dialog_win, row, 2 + static_cast<int>(confirm_label.size()) + 2, "%s", cancel_label.c_str());
     } else {
-        msg << "Kill process:";
-    }
-    mvwprintw(dialog_win, 2, 2, "%s", msg.str().c_str());
-
-    std::ostringstream proc_info;
-    proc_info << kd.target_name << " (PID " << kd.target_pid << ")";
-    wattron(dialog_win, A_BOLD);
-    mvwprintw(dialog_win, 3, 4, "%s", proc_info.str().c_str());
-    wattroff(dialog_win, A_BOLD);
-
-    int row = 5;
-
-    // Error message
-    if (!kd.error_message.empty()) {
-        wattron(dialog_win, COLOR_PAIR(COLOR_PAIR_ERROR) | A_BOLD);
-        mvwprintw(dialog_win, row++, 2, "%s", kd.error_message.c_str());
-        wattroff(dialog_win, COLOR_PAIR(COLOR_PAIR_ERROR) | A_BOLD);
-        row++;
+        mvwprintw(dialog_win, row + 1, 2, "%s", cancel_label.c_str());
     }
 
-    // Buttons
-    if (kd.show_force_option) {
-        // Show force kill option
-        mvwprintw(dialog_win, row++, 2, "Process did not terminate. Force kill?");
-
-        wattron(dialog_win, COLOR_PAIR(COLOR_PAIR_DIALOG_BUTTON));
-        mvwprintw(dialog_win, row, 6, " [Y] Force Kill (SIGKILL) ");
-        wattroff(dialog_win, COLOR_PAIR(COLOR_PAIR_DIALOG_BUTTON));
-
-        mvwprintw(dialog_win, row, 35, " [N] Cancel ");
-    } else {
-        wattron(dialog_win, COLOR_PAIR(COLOR_PAIR_DIALOG_BUTTON));
-        mvwprintw(dialog_win, row, 6, " [Y] Kill (SIGTERM) ");
-        wattroff(dialog_win, COLOR_PAIR(COLOR_PAIR_DIALOG_BUTTON));
-
-        mvwprintw(dialog_win, row, 30, " [N] Cancel ");
-    }
-
-    // Refresh dialog
     wnoutrefresh(dialog_win);
-
-    // Delete temporary window (but leave content on screen until next render)
-    delwin(dialog_win);
+    delwin(dialog_win);  // Content stays on screen until the next render
+    kill_dialog_on_screen_ = true;
 }
 
 void TuiApp::render_help_overlay() {
@@ -89,7 +157,7 @@ void TuiApp::render_help_overlay() {
     getmaxyx(stdscr, max_y, max_x);
 
     // Help dialog dimensions (shrink to fit small terminals; content clips)
-    constexpr int help_width = 60;
+    const int help_width = std::min(60, max_x - 2);
     const int help_height = std::min(39, max_y - 2);
     const int help_x = (max_x - help_width) / 2;
     const int help_y = (max_y - help_height) / 2;

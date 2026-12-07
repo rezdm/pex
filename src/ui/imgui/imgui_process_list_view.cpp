@@ -181,8 +181,16 @@ void ImGuiApp::render_ghost_row(const ProcessInfo& info) {
 
 void ImGuiApp::render_process_tree_node(ProcessNode& node, const int depth,
         const std::unordered_map<int, std::vector<const ProcessInfo*>>& ghost_children) {
-    // Kernel threads hidden: skip the node and its (kernel) subtree
-    if (!view_model_.process_list.show_kernel_threads && node.info.is_kernel_thread) return;
+    // Kernel threads hidden: skip the node itself, but not user processes
+    // below it (Linux user-mode helpers under kthreadd, Solaris init under
+    // sched), which take its place in the tree (issue #119).
+    if (!view_model_.process_list.show_kernel_threads && node.info.is_kernel_thread) {
+        for (auto& child : node.children) {
+            render_process_tree_node(*child, depth, ghost_children);
+        }
+        render_ghost_children(node.info.pid, ghost_children);
+        return;
+    }
 
     ImGui::PushID(node.info.pid);
     ImGui::TableNextRow();
@@ -219,7 +227,8 @@ void ImGuiApp::render_process_tree_node(ProcessNode& node, const int depth,
     const std::string label = std::format("{}##{}", node.info.name, node.info.pid);
     const bool is_open = ImGui::TreeNodeEx(label.c_str(), flags);
 
-    if (ImGui::IsItemClicked()) {
+    const bool label_clicked = ImGui::IsItemClicked();
+    if (label_clicked) {
         view_model_.process_list.selected_pid = node.info.pid;
         refresh_selected_details();
     }
@@ -281,13 +290,16 @@ void ImGuiApp::render_process_tree_node(ProcessNode& node, const int depth,
     // the tree label, handled above so the arrow still toggles expand), and
     // open the history popup on a double-click anywhere in the row — issue #92
     // previously only the name cell responded to double-click.
-    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)) {
+    // AllowWhenBlockedByActiveItem: clicking the name makes the tree node the
+    // active item, and the window then reports itself as not hovered, so a
+    // double-click on the name never reached this check (issue #127).
+    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows | ImGuiHoveredFlags_AllowWhenBlockedByActiveItem)) {
         const ImVec2 mouse_pos = ImGui::GetMousePos();
         const float win_x = ImGui::GetWindowPos().x;
         const float win_w = ImGui::GetWindowWidth();
         if (mouse_pos.x >= win_x && mouse_pos.x <= win_x + win_w &&
             mouse_pos.y >= row_y_min && mouse_pos.y <= row_y_max) {
-            if (ImGui::IsMouseClicked(0) && !ImGui::IsItemClicked()) {
+            if (ImGui::IsMouseClicked(0) && !label_clicked) {
                 view_model_.process_list.selected_pid = node.info.pid;
                 refresh_selected_details();
             }
@@ -355,8 +367,8 @@ void ImGuiApp::render_process_list() {
         std::vector<ProcessNode*> flat_list;
         std::function<void(ProcessNode*)> flatten;
         flatten = [&](ProcessNode* node) {
-            if (!show_kernel && node->info.is_kernel_thread) return;
-            flat_list.push_back(node);
+            // Hidden kernel threads hide only themselves (#119)
+            if (show_kernel || !node->info.is_kernel_thread) flat_list.push_back(node);
             for (auto& child : node->children) {
                 flatten(child.get());
             }

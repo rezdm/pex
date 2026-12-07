@@ -6,12 +6,15 @@
 #include "../src/core/services/history_store.hpp"
 #include "../src/core/services/settings.hpp"
 #include "../src/core/services/snapshot_diff.hpp"
+#include "../src/platform/common/tree_kill.hpp"
+#include "../src/ui/common/kill_dialog_controller.hpp"
 #ifdef __linux__
 #include "../src/platform/linux/procfs/procfs_stat_parse.hpp"
 #include "../src/platform/linux/procfs/procfs_net_parse.hpp"
 #include <arpa/inet.h>
 #endif
 
+#include <algorithm>
 #include <bit>
 #include <chrono>
 #include <cstdio>
@@ -21,10 +24,13 @@
 #include <format>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 
@@ -139,14 +145,14 @@ void test_history_store() {
     CHECK_EQ(hs.sample_count(), size_t{3});
 
     // Metric series: oldest -> newest, cpu = user + kernel
-    const auto series = hs.get_metric_series(1, pex::HistoryMetric::Cpu, 10);
+    const auto series = hs.get_metric_series({1}, pex::HistoryMetric::Cpu, 10);
     CHECK_EQ(series.size(), size_t{3});
     if (series.size() == 3) {
         CHECK_EQ(series.front(), 30.0f);  // 20 + 10
         CHECK_EQ(series.back(), 60.0f);   // 40 + 20
     }
     // Absent PID yields zeros, not gaps
-    const auto absent = hs.get_metric_series(999, pex::HistoryMetric::Cpu, 10);
+    const auto absent = hs.get_metric_series({999}, pex::HistoryMetric::Cpu, 10);
     CHECK_EQ(absent.size(), size_t{3});
     if (!absent.empty()) CHECK_EQ(absent.back(), 0.0f);
 
@@ -161,7 +167,7 @@ void test_history_store() {
     }
 
     // Summed series for a PID set
-    const auto ps = hs.get_series({1}, 10);
+    const auto ps = hs.get_series({{1, 0}}, 10);
     CHECK_EQ(ps.cpu_user.size(), size_t{3});
     if (!ps.cpu_user.empty()) CHECK_EQ(ps.cpu_user.back(), 40.0f);
 
@@ -192,6 +198,65 @@ void test_csv_export_formula_injection(const std::string& tmpdir) {
     const std::string sys_csv = read_whole_file(base + "-system.csv");
     CHECK(sys_csv.find("cpu_usage_pct") != std::string::npos);
 }
+
+// One PID, two process instances (the PID was reused): history, export and
+// the snapshot diff must keep them apart (issue #118).
+void test_pid_reuse_instances(const std::string& tmpdir) {
+    auto with_token = [](const std::string& name, const double cpu, const uint64_t token) {
+        auto snap = std::make_shared<pex::DataSnapshot>(make_snapshot(5, name, cpu, 1.0));
+        snap->process_map[5]->info.start_token = token;
+        return snap;
+    };
+    const auto old_snap = with_token("old-proc", 50.0, 100);
+    const auto new_snap = with_token("new-proc", 10.0, 200);
+
+    pex::HistoryStore hs(10);
+    hs.record(*old_snap);
+    hs.record(*new_snap);
+
+    const auto aggs = hs.aggregate(10);
+    CHECK_EQ(aggs.size(), size_t{2});
+    for (const auto& a : aggs) {
+        CHECK_EQ(a.present_ticks, size_t{1});
+        CHECK(a.start_token == 100 ? a.name == "old-proc" : a.name == "new-proc");
+    }
+    // The new process's history doesn't include its predecessor's samples
+    const auto series = hs.get_metric_series({5, 200}, pex::HistoryMetric::Cpu, 10);
+    CHECK(series.size() == 2 && series[0] == 0.0f && series[1] == 15.0f);
+    const auto both = hs.get_series({{5, 0}}, 10);  // Unknown token: any instance
+    CHECK(both.cpu_user.size() == 2 && both.cpu_user[0] == 50.0f);
+
+    // Each CSV row carries the name of the instance sampled at that tick
+    std::string error;
+    CHECK(hs.export_csv(tmpdir + "/reuse", error));
+    const std::string csv = read_whole_file(tmpdir + "/reuse-processes.csv");
+    CHECK(csv.find("\"old-proc\"") != std::string::npos);
+    CHECK(csv.find("\"new-proc\"") != std::string::npos);
+
+    // The diff reports the old instance as exited and the new one as new
+    const auto diff = pex::compute_snapshot_diff(old_snap, new_snap.get());
+    CHECK(diff.new_pids.contains(5));
+    CHECK(diff.exited_processes.size() == 1 && diff.exited_processes[0]->name == "old-proc");
+}
+
+#ifdef __linux__
+// Export into files that reject writes (symlinks to /dev/full, which returns
+// ENOSPC): the failure only surfaces when the buffered rows are flushed on
+// close, and must be reported (issue #125).
+void test_csv_export_write_failure(const std::string& tmpdir) {
+    namespace fs = std::filesystem;
+    pex::HistoryStore hs(4);
+    hs.record(make_snapshot(7, "proc", 5.0, 1.0));
+    const std::string base = tmpdir + "/full";
+    std::error_code ec;
+    fs::create_symlink("/dev/full", base + "-system.csv", ec);
+    fs::create_symlink("/dev/full", base + "-processes.csv", ec);
+    if (ec || !fs::exists("/dev/full")) return;  // Can't set up: nothing to check
+    std::string error;
+    CHECK(!hs.export_csv(base, error));
+    CHECK(!error.empty());
+}
+#endif
 
 // Snapshot with an arbitrary set of PIDs (flat tree) for diff tests
 std::shared_ptr<pex::DataSnapshot> make_pid_snapshot(const std::vector<int>& pids) {
@@ -277,6 +342,20 @@ bool is_tree_root(const pex::DataSnapshot& snap, const int pid) {
     return false;
 }
 
+// Every PID in the published tree, with repeats, for "exactly once" checks.
+void collect_tree_pids(const pex::ProcessNode& node, std::vector<int>& out) {
+    out.push_back(node.info.pid);
+    for (const auto& c : node.children) collect_tree_pids(*c, out);
+}
+
+bool tree_has_each_pid_once(const pex::DataSnapshot& snap, std::vector<int> expected) {
+    std::vector<int> seen;
+    for (const auto& r : snap.process_tree) collect_tree_pids(*r, seen);
+    std::ranges::sort(seen);
+    std::ranges::sort(expected);
+    return seen == expected && snap.process_map.size() == expected.size();
+}
+
 void test_tree_recycled_parent_pids() {
     using namespace std::chrono_literals;
     const auto t0 = std::chrono::system_clock::time_point{} + 1'000'000s;
@@ -334,6 +413,73 @@ void test_tree_recycled_parent_pids() {
     CHECK_EQ(published_parent(*snap, 900), 800);
 
     CHECK_EQ(snap->process_tree.size(), size_t{3});  // 1, 600, 1000
+    CHECK(tree_has_each_pid_once(*snap, {1, 1000, 500, 1100, 600, 700, 800, 900, 950, 960}));
+}
+
+void test_tree_equal_time_cycles() {
+    using namespace std::chrono_literals;
+    const auto t0 = std::chrono::system_clock::time_point{} + 1'000'000s;
+    auto proc = [](const int pid, const int ppid, const std::chrono::system_clock::time_point start) {
+        pex::ProcessInfo p;
+        p.pid = pid;
+        p.parent_pid = ppid;
+        p.start_time = start;
+        p.thread_count = 1;
+        return p;
+    };
+    // Parent cycles the start-time check can't resolve (equal or unknown
+    // times), each with a descendant. They used to vanish from the tree and
+    // process_map while still being counted (issue #117).
+    const auto snap = collect_once({
+        proc(1, 0, t0),
+        proc(2001, 2000, t0 + 5s),
+        proc(2000, 2001, t0 + 5s),
+        proc(2002, 2001, t0 + 6s),
+        proc(3001, 3000, {}),
+        proc(3000, 3001, {}),
+        proc(3002, 3000, t0),
+        proc(4000, 4001, t0 + 9s),  // Known time beats unknown when cutting
+        proc(4001, 4000, {}),
+    });
+    CHECK(snap != nullptr);
+    if (!snap) return;
+    CHECK_EQ(snap->process_count, 9);
+    CHECK(tree_has_each_pid_once(*snap, {1, 2000, 2001, 2002, 3000, 3001, 3002, 4000, 4001}));
+    // Cut at the oldest member (ties: lowest PID); the rest hangs from it
+    CHECK(is_tree_root(*snap, 2000));
+    CHECK(is_tree_child(*snap, 2001, 2000));
+    CHECK(is_tree_child(*snap, 2002, 2001));
+    CHECK_EQ(published_parent(*snap, 2000), -1);
+    CHECK(is_tree_root(*snap, 3000));
+    CHECK(is_tree_child(*snap, 3001, 3000));
+    CHECK(is_tree_child(*snap, 3002, 3000));
+    CHECK(is_tree_root(*snap, 4000));
+    CHECK(is_tree_child(*snap, 4001, 4000));
+}
+
+void test_refresh_interval_shortening() {
+    FakeProcessProvider procs;
+    pex::ProcessInfo p;
+    p.pid = 1;
+    procs.processes = {p};
+    FakeSystemProvider sys;
+    pex::DataStore store(&procs, &sys);
+    store.set_refresh_interval(4000);
+    store.start();
+    std::shared_ptr<pex::DataSnapshot> first;
+    for (int i = 0; i < 500 && !(first && !first->process_map.empty()); i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        first = store.get_snapshot();
+    }
+    // Shortening the interval takes effect now, not after the old 4 s (#124)
+    store.set_refresh_interval(100);
+    bool refreshed = false;
+    for (int i = 0; i < 100 && !refreshed; i++) {  // up to ~1 s
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        refreshed = store.get_snapshot() != first;
+    }
+    store.stop();
+    CHECK(refreshed);
 }
 
 void test_snapshot_diff() {
@@ -473,6 +619,208 @@ void test_procfs_net_address() {
 
 } // namespace
 
+// A fake process table for tree_kill::run(): which PIDs exist, which ignore
+// SIGTERM or refuse signals, and the order signals arrived in.
+struct FakeProcTable {
+    struct Proc {
+        uint64_t token = 0;
+        bool alive = true;
+        bool ignores_term = false;
+        bool denied = false;
+    };
+    std::map<int, Proc> procs;
+    std::vector<int> sent;
+
+    pex::tree_kill::Ops ops() {
+        pex::tree_kill::Ops o;
+        o.token_of = [this](const int pid) -> std::optional<uint64_t> {
+            const auto it = procs.find(pid);
+            if (it == procs.end() || !it->second.alive) return std::nullopt;
+            return it->second.token;
+        };
+        o.is_zombie = [](int) { return false; };
+        o.send = [this](const int pid, const bool force) {
+            const auto it = procs.find(pid);
+            if (it == procs.end() || !it->second.alive) return ESRCH;
+            if (it->second.denied) return EPERM;
+            sent.push_back(pid);
+            if (force || !it->second.ignores_term) it->second.alive = false;
+            return 0;
+        };
+        o.term_wait = o.kill_wait = o.poll_interval = std::chrono::milliseconds(1);
+        return o;
+    }
+};
+
+size_t index_of(const std::vector<int>& v, const int x) {
+    return static_cast<size_t>(std::find(v.begin(), v.end(), x) - v.begin());
+}
+
+void test_tree_kill_helper() {
+    using pex::tree_kill::ProcEntry;
+    using pex::tree_kill::run;
+    // Leaves first even when PIDs have wrapped (children numerically lower
+    // than their parents): sorting by PID got this wrong (issue #116).
+    {
+        FakeProcTable t;
+        t.procs = {{500, {5}}, {100, {1}}, {50, {2}}, {700, {7}}};
+        const std::vector<ProcEntry> scan = {{500, 1, 5}, {100, 500, 1}, {50, 100, 2}, {700, 500, 7}};
+        const auto r = run(500, 5, scan, {}, false, t.ops());
+        CHECK(r.success);
+        CHECK(!r.process_still_running);
+        CHECK_EQ(t.sent.size(), 4u);
+        CHECK(index_of(t.sent, 50) < index_of(t.sent, 100));
+        CHECK(index_of(t.sent, 100) < index_of(t.sent, 500));
+        CHECK(index_of(t.sent, 700) < index_of(t.sent, 500));
+    }
+    // A child that ignores SIGTERM is reported, not hidden behind the root's
+    // exit; Force Kill then reaches it after it was reparented to init.
+    {
+        FakeProcTable t;
+        t.procs = {{10, {100}}, {20, {200, true, true}}};
+        const auto r = run(10, 100, {{10, 1, 100}, {20, 10, 200}}, {}, false, t.ops());
+        CHECK(r.success);
+        CHECK(r.process_still_running);
+        CHECK_EQ(r.survivors.size(), 1u);
+        CHECK(r.survivors.size() == 1 && r.survivors[0].pid == 20 && r.survivors[0].token == 200);
+        CHECK(r.error_message.find("1 of 2") != std::string::npos);
+
+        const std::vector<ProcEntry> after = {{20, 1, 200}};  // Root gone, child reparented
+        const auto missing = run(10, 100, after, {}, true, t.ops());
+        CHECK(!missing.success);  // Without the survivors there's nothing to do
+        const auto forced = run(10, 100, after, r.survivors, true, t.ops());
+        CHECK(forced.success);
+        CHECK(!forced.process_still_running);
+        CHECK(!t.procs[20].alive);
+    }
+    // Root PID reused since it was displayed: nothing is signalled
+    {
+        FakeProcTable t;
+        t.procs = {{10, {999}}, {20, {200}}};
+        const auto r = run(10, 100, {{10, 1, 999}, {20, 10, 200}}, {}, false, t.ops());
+        CHECK(!r.success);
+        CHECK(t.sent.empty());
+        CHECK(r.error_message.find("reused") != std::string::npos);
+    }
+    // A parent cycle from a non-atomic scan terminates, each PID signalled once
+    {
+        FakeProcTable t;
+        t.procs = {{30, {3}}, {31, {4}}};
+        const auto r = run(30, 3, {{30, 31, 3}, {31, 30, 4}}, {}, false, t.ops());
+        CHECK(r.success);
+        CHECK_EQ(t.sent.size(), 2u);
+    }
+    // A refused signal is a partial failure; a recycled victim is skipped
+    {
+        FakeProcTable t;
+        t.procs = {{10, {100}}, {20, {200, true, false, true}}, {21, {555}}};
+        const auto r = run(10, 100, {{10, 1, 100}, {20, 10, 200}, {21, 10, 210}}, {}, false, t.ops());
+        CHECK(!r.success);
+        CHECK(r.error_message.find("could not be signalled") != std::string::npos);
+        CHECK_EQ(index_of(t.sent, 21), t.sent.size());  // Token 210 != live 555: left alone
+    }
+}
+
+class FakeKiller final : public pex::IProcessKiller {
+public:
+    std::optional<uint64_t> live_token;
+    pex::KillResult next;
+    bool graceful = true;
+    std::optional<uint64_t> last_token;
+    std::vector<pex::KillTarget> last_also;
+    bool last_force = false;
+    int calls = 0;
+
+    std::optional<uint64_t> process_start_token(int) override { return live_token; }
+    pex::KillResult kill_process(int, const bool force, const std::optional<uint64_t> token) override {
+        calls++;
+        last_force = force;
+        last_token = token;
+        return next;
+    }
+    pex::KillResult kill_process_tree(int, const bool force, const std::optional<uint64_t> token,
+                                      const std::vector<pex::KillTarget>& also) override {
+        calls++;
+        last_force = force;
+        last_token = token;
+        last_also = also;
+        return next;
+    }
+    bool supports_graceful_kill() const override { return graceful; }
+};
+
+void test_kill_dialog_controller() {
+    namespace kd_ = pex::kill_dialog;
+    pex::ProcessInfo info;
+    info.pid = 42;
+    info.name = "victim";
+    info.start_token = 111;
+
+    // The token comes from the displayed snapshot, not a live lookup: a live
+    // lookup authorizes whatever process has reused the PID (issue #112).
+    {
+        FakeKiller k;
+        k.live_token = 222;
+        pex::KillDialogViewModel kd;
+        kd_::open(kd, k, info, false);
+        CHECK(kd.is_visible);
+        CHECK(kd.target_token == std::optional<uint64_t>(111));
+        kd_::execute(kd, k, false);
+        CHECK(k.last_token == std::optional<uint64_t>(111));
+    }
+    // A refused SIGTERM keeps its message and offers no pointless Force Kill (#128)
+    {
+        FakeKiller k;
+        k.next = {false, true, "Permission denied.", {}};
+        pex::KillDialogViewModel kd;
+        kd_::open(kd, k, info, false);
+        kd_::execute(kd, k, false);
+        CHECK(kd.is_visible);
+        CHECK(!kd.show_force_option);
+        CHECK_EQ(kd.error_message, std::string("Permission denied."));
+    }
+    // Tree survivors are kept and handed back on Force Kill (#116)
+    {
+        FakeKiller k;
+        k.next = {true, true, "SIGTERM sent.", {{20, 7}}};
+        pex::KillDialogViewModel kd;
+        kd_::open(kd, k, info, true);
+        kd_::execute(kd, k, false);
+        CHECK(kd.show_force_option);
+        k.next = {true, false, {}, {}};
+        kd_::execute(kd, k, true);
+        CHECK(k.last_force);
+        CHECK(k.last_also.size() == 1 && k.last_also[0].pid == 20 && k.last_also[0].token == 7);
+        CHECK(!kd.is_visible);  // Clean result closes the dialog
+    }
+    // Windows: no graceful stage, so no SIGTERM-then-Force sequence (#114)
+    {
+        FakeKiller k;
+        k.graceful = false;
+        k.next = {true, true, "still running", {}};
+        pex::KillDialogViewModel kd;
+        kd_::open(kd, k, info, false);
+        CHECK(!kd.graceful_available);
+        kd_::execute(kd, k, true);
+        CHECK(!kd.show_force_option);
+    }
+    // Unknown snapshot token: fall back to a live lookup; none at all: refuse
+    {
+        FakeKiller k;
+        pex::ProcessInfo unknown = info;
+        unknown.start_token = 0;
+        k.live_token = 333;
+        pex::KillDialogViewModel kd;
+        kd_::open(kd, k, unknown, false);
+        CHECK(kd.target_token == std::optional<uint64_t>(333));
+        k.live_token.reset();
+        kd_::open(kd, k, unknown, false);
+        kd_::execute(kd, k, false);
+        CHECK_EQ(k.calls, 0);
+        CHECK(kd.is_visible);
+    }
+}
+
 int main() {
     // Private scratch area for files the tests create (portable: no mkdtemp,
     // which is POSIX-only and rooted at /tmp).
@@ -492,8 +840,16 @@ int main() {
     test_settings_roundtrip(tmpdir);
     test_history_store();
     test_csv_export_formula_injection(tmpdir);
+    test_pid_reuse_instances(tmpdir);
+#ifdef __linux__
+    test_csv_export_write_failure(tmpdir);
+#endif
     test_snapshot_diff();
     test_tree_recycled_parent_pids();
+    test_tree_equal_time_cycles();
+    test_refresh_interval_shortening();
+    test_tree_kill_helper();
+    test_kill_dialog_controller();
 #ifdef __linux__
     test_procfs_thread_stat();
     test_procfs_net_address();

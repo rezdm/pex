@@ -6,7 +6,7 @@
 namespace pex {
 
 enum class ProcessEventType {
-    Fork,  // New process created (pid = child, parent_pid = parent)
+    Fork,  // New process created (pid = child, 0 if unknown; parent_pid = parent)
     Exec,  // Process replaced its image (pid)
     Exit   // Process terminated (pid, exit_code)
 };

@@ -86,7 +86,7 @@ private:
     static std::string format_time(std::chrono::system_clock::time_point tp);
 
     // Kill functionality
-    void request_kill_process(int pid, const std::string& name, bool is_tree);
+    void request_kill_process(const ProcessInfo& info, bool is_tree);
     void execute_kill(bool force);
     static void collect_tree_pids(const ProcessNode* node, std::vector<int>& pids);
 
@@ -198,7 +198,7 @@ private:
     int history_window_idx_ = 2;   // 0=1min 1=5min 2=all recorded
     // Cached aggregation (recomputed on parameter change or every second)
     std::vector<ProcessAggregate> history_aggregates_;
-    std::unordered_map<int, std::vector<float>> history_sparklines_;
+    std::unordered_map<ProcessInstance, std::vector<float>, ProcessInstanceHash> history_sparklines_;
     std::chrono::steady_clock::time_point history_cache_time_{};
     int history_cache_metric_ = -1;
     int history_cache_window_ = -1;

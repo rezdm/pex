@@ -25,13 +25,11 @@ static bool is_last_child(ProcessNode* node, const std::unordered_map<int, Proce
     return parent->children.back()->info.pid == node->info.pid;
 }
 
-// Check if node has a visible parent in the tree
-static bool has_visible_parent(ProcessNode* node, const std::unordered_map<int, ProcessNode*>& process_map) {
-    return process_map.contains(node->info.parent_pid);
-}
-
-// Build list of ancestors from node to root (excluding node itself)
-static std::vector<ProcessNode*> get_ancestors(ProcessNode* node, const std::unordered_map<int, ProcessNode*>& process_map) {
+// Build list of ancestors from node to root (excluding node itself). With
+// hide_kernel, hidden kernel threads are left out, so a user process below
+// one is drawn under its nearest visible ancestor (issue #119).
+static std::vector<ProcessNode*> get_ancestors(ProcessNode* node, const std::unordered_map<int, ProcessNode*>& process_map,
+                                               const bool hide_kernel) {
     std::vector<ProcessNode*> ancestors;
     int pid = node->info.parent_pid;
     int prev_pid = node->info.pid;
@@ -41,7 +39,9 @@ static std::vector<ProcessNode*> get_ancestors(ProcessNode* node, const std::uno
     int max_depth = 100;
     while (process_map.contains(pid) && pid != prev_pid && max_depth-- > 0) {
         ProcessNode* ancestor = process_map.at(pid);
-        ancestors.push_back(ancestor);
+        if (!(hide_kernel && ancestor->info.is_kernel_thread)) {
+            ancestors.push_back(ancestor);
+        }
         prev_pid = pid;
         pid = ancestor->info.parent_pid;
         // Also stop if parent points to itself
@@ -55,11 +55,9 @@ static std::vector<ProcessNode*> get_ancestors(ProcessNode* node, const std::uno
 
 // Build the tree connector prefix for a node
 // Returns a vector where each entry indicates whether to draw │ (true) or space (false)
-static std::vector<bool> get_tree_path(ProcessNode* node, const std::unordered_map<int, ProcessNode*>& process_map) {
+static std::vector<bool> get_tree_path(const std::vector<ProcessNode*>& ancestors,
+                                       const std::unordered_map<int, ProcessNode*>& process_map) {
     std::vector<bool> path;
-
-    // Get all ancestors (oldest first)
-    const auto ancestors = get_ancestors(node, process_map);
 
     // For each ancestor (except the root), check if it has more siblings
     // We skip the first ancestor (root) because there's nothing to draw above it
@@ -127,9 +125,11 @@ void TuiApp::render_process_tree() {
         const bool has_children = !node->children.empty();
         const bool is_collapsed = view_model_.process_list.collapsed_pids.contains(info.pid);
 
-        const bool has_parent = has_visible_parent(node, current_data_->process_map);
+        const auto ancestors = get_ancestors(node, current_data_->process_map,
+                                             !view_model_.process_list.show_kernel_threads);
+        const bool has_parent = !ancestors.empty();  // Has a visible parent row
         const bool node_is_last = is_last_child(node, current_data_->process_map);
-        auto tree_path = get_tree_path(node, current_data_->process_map);
+        auto tree_path = get_tree_path(ancestors, current_data_->process_map);
 
         // Use pre-computed tree totals from DataStore (avoids O(n^2) recalculation)
         const double tree_cpu = node->tree_cpu_percent;
