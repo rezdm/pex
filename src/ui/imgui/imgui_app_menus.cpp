@@ -15,7 +15,9 @@ void ImGuiApp::render_menu_bar() {
             }
             ImGui::Separator();
             if (ImGui::MenuItem("Exit", "Alt+F4")) {
-                glfwSetWindowShouldClose(glfwGetCurrentContext(), GLFW_TRUE);
+                // The app's own window: with Metal (GLFW_NO_API) there is no
+                // current context and glfwGetCurrentContext() is NULL (#120)
+                glfwSetWindowShouldClose(window_, GLFW_TRUE);
             }
             ImGui::EndMenu();
         }
