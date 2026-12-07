@@ -12,6 +12,7 @@
 #include <unistd.h>
 
 #include <charconv>
+#include <climits>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -547,6 +548,26 @@ std::vector<MemoryMapInfo> SolarisProcessDataProvider::get_memory_maps(int pid) 
         return maps;
     }
 
+    // pr_mapname is the name of an entry under /proc/<pid>/object (e.g.
+    // "a.out", "zfs.65538.65547.12345"), not a path. /proc/<pid>/path/<name>
+    // is a symlink to the real file when the kernel still knows its path;
+    // fall back to the object name otherwise (issue #123). Resolved once per
+    // name: a library is usually mapped several times.
+    const std::string path_dir = "/proc/" + std::to_string(pid) + "/path/";
+    std::map<std::string, std::string> resolved;
+    auto resolve = [&](const std::string& object_name) -> const std::string& {
+        auto [it, inserted] = resolved.try_emplace(object_name, object_name);
+        if (inserted) {
+            char target[PATH_MAX];
+            const std::string link = path_dir + object_name;
+            if (const ssize_t len = readlink(link.c_str(), target, sizeof(target) - 1);
+                len > 0 && target[0] == '/') {
+                it->second.assign(target, static_cast<size_t>(len));
+            }
+        }
+        return it->second;
+    };
+
     prmap_t pmap;
     while (read(fd, &pmap, sizeof(pmap)) == sizeof(pmap)) {
         MemoryMapInfo mm;
@@ -566,7 +587,15 @@ std::vector<MemoryMapInfo> SolarisProcessDataProvider::get_memory_maps(int pid) 
         perms += (pmap.pr_mflags & MA_SHARED) ? 's' : 'p';
         mm.permissions = perms;
 
-        mm.pathname = pmap.pr_mapname[0] ? pmap.pr_mapname : "[anon]";
+        if (pmap.pr_mapname[0]) {
+            // pr_mapname is a fixed-size array, not guaranteed NUL-terminated
+            const char* const name_end = std::find(pmap.pr_mapname,
+                                                   pmap.pr_mapname + sizeof(pmap.pr_mapname), '\0');
+            const std::string object_name(pmap.pr_mapname, name_end);
+            mm.pathname = resolve(object_name);
+        } else {
+            mm.pathname = "[anon]";
+        }
 
         maps.push_back(std::move(mm));
     }
@@ -629,6 +658,17 @@ std::vector<LibraryInfo> SolarisProcessDataProvider::get_libraries(int pid) {
     // Get memory maps and extract library paths
     auto maps = get_memory_maps(pid);
 
+    // The main executable's object is "a.out". get_memory_maps() resolves it
+    // to the real path when it can, so recognize that path as well.
+    std::string exe_path;
+    {
+        char target[PATH_MAX];
+        const std::string link = "/proc/" + std::to_string(pid) + "/path/a.out";
+        if (const ssize_t len = readlink(link.c_str(), target, sizeof(target) - 1); len > 0) {
+            exe_path.assign(target, static_cast<size_t>(len));
+        }
+    }
+
     for (const auto& mm : maps) {
         if (mm.pathname.empty() || mm.pathname[0] == '[') continue;
 
@@ -650,21 +690,7 @@ std::vector<LibraryInfo> SolarisProcessDataProvider::get_libraries(int pid) {
 
             li.total_size = static_cast<int64_t>(mm.size_bytes);
             li.resident_size = 0;  // prmap_t does not provide RSS (0 = unknown)
-            // On Solaris the main executable's pr_mapname is "a.out"
-            li.is_executable = (mm.pathname == "a.out");
-            if (li.is_executable) {
-                // Prefer the resolved real path of the executable when available
-                try {
-                    std::string exe = fs::read_symlink("/proc/" + std::to_string(pid) + "/path/a.out").string();
-                    if (!exe.empty()) {
-                        li.path = exe;
-                        auto exe_slash = exe.rfind('/');
-                        li.name = (exe_slash != std::string::npos) ? exe.substr(exe_slash + 1) : exe;
-                    }
-                } catch (const std::exception&) {
-                    // Keep "a.out" if the symlink cannot be resolved
-                }
-            }
+            li.is_executable = mm.pathname == "a.out" || (!exe_path.empty() && mm.pathname == exe_path);
             lib_map[mm.pathname] = std::move(li);
         } else {
             // Accumulate sizes for same library
