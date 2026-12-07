@@ -176,6 +176,9 @@ private:
     // Set by render_kill_dialog(): true only while the target and the
     // confirmation key are actually on screen (issue #115).
     mutable bool kill_dialog_on_screen_ = false;
+    // CPU count the current window layout was computed for (issue #128)
+    size_t layout_cpu_count_ = 0;
+    void relayout_if_cpu_count_changed();
 
     // Scroll positions
     int process_scroll_offset_ = 0;

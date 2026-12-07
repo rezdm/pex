@@ -28,6 +28,7 @@ void TuiApp::create_windows() {
     getmaxyx(stdscr, max_y, max_x);
 
     terminal_too_small_ = false;
+    layout_cpu_count_ = view_model_.system_panel.per_cpu_usage.size();
 
     // Minimum terminal size check
     constexpr int kMinWidth = 40;
@@ -114,6 +115,17 @@ void TuiApp::create_windows() {
 void TuiApp::resize_windows() {
     cleanup_windows();
     create_windows();
+}
+
+// The expanded CPU panel is as tall as the CPU count requires, and that count
+// is only known once a snapshot has arrived: the windows are created before
+// the first one, so with the expanded panel saved the panel stayed one row
+// tall and cut off the memory, swap and task lines (issue #128).
+void TuiApp::relayout_if_cpu_count_changed() {
+    if (system_panel_expanded_ &&
+        view_model_.system_panel.per_cpu_usage.size() != layout_cpu_count_) {
+        resize_windows();
+    }
 }
 
 void TuiApp::cleanup_windows() {

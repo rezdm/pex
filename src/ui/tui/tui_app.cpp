@@ -148,6 +148,7 @@ void TuiApp::run() {
     }
 
     view_model_.update_from_snapshot(current_data_);
+    relayout_if_cpu_count_changed();
 
     running_ = true;
     auto last_update = std::chrono::steady_clock::now();
@@ -202,6 +203,7 @@ void TuiApp::run() {
                     : SnapshotDiff{};
                 current_data_ = new_data;
                 view_model_.update_from_snapshot(current_data_);
+                relayout_if_cpu_count_changed();
                 // A new snapshot means the selected process's dynamic details
                 // (network, files, threads, ...) may have changed; re-fetch
                 // them so open tabs don't show stale data (issue #94).
